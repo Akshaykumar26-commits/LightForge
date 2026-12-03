@@ -5,20 +5,22 @@ import os
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from . import __version__
-from .geometry import analyse, load_mesh, repair_mesh
+from .geometry import analyse, load_mesh, repair_mesh, segment_faces
 from .materials import MATERIALS, get_material
 from .limits import RateLimiter, client_ip, remove_older_than
-from .optimizer import OptimizeParams, estimate_size, optimize
+from .optimizer import OptimizeParams, estimate_size, optimize, optimize_setup
+from .setup import Load, Setup, Support
 from .samples import SAMPLES, build_sample
 
 # Deployment settings come from the environment; the defaults are right for local development.
@@ -50,6 +52,7 @@ UPLOAD_LIMITER = RateLimiter(int(os.environ.get("LIGHTFORGE_UPLOADS_PER_HOUR", "
 JOB_LIMITER = RateLimiter(int(os.environ.get("LIGHTFORGE_JOBS_PER_HOUR", "20")), 3600)
 
 app = FastAPI(title="LightForge", version=__version__)
+app.add_middleware(GZipMiddleware, minimum_size=1000)  # face tables of big meshes are large
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
@@ -165,13 +168,44 @@ def estimate(file_id: str, resolution: int = 24) -> dict:
     return estimate_size(mesh, resolution, MAX_ELEMENTS)
 
 
+@app.get("/faces/{file_id}")
+def faces(file_id: str, angle: float = 30.0) -> dict:
+    """The part's faces (flat faces, holes, fillets) for picking supports and loads.
+
+    `triangle_face` gives the face id of every triangle of `/mesh/{file_id}`, in the same order.
+    A lower `angle` (degrees) splits faces joined through a fillet; a higher one merges curves.
+    """
+    if not 1.0 <= angle <= 80.0:
+        raise HTTPException(422, "angle must be between 1 and 80 degrees")
+    mesh, _ = repair_mesh(load_mesh(_upload_path(file_id)))
+    groups, triangle_face = segment_faces(mesh, angle)
+    return {"angle": angle, "faces": [asdict(g) for g in groups], "triangle_face": triangle_face.tolist()}
+
+
 # ------------------------------------------------------------------ optimize jobs
+class SupportIn(BaseModel):
+    faces: list[int] = Field(min_length=1)  # face ids from /faces
+    fixed: tuple[bool, bool, bool] = (True, True, True)  # which of x, y, z the supports hold
+
+
+class LoadIn(BaseModel):
+    faces: list[int] = Field(min_length=1)
+    kind: Literal["force", "pressure", "moment"] = "force"
+    vector: tuple[float, float, float] = (0.0, 0.0, 0.0)  # force in N, or moment in N*mm (direction = axis)
+    pressure: float = 0.0  # MPa, positive pushes into the surface
+
+
 class OptimizeRequest(BaseModel):
     file_id: str
     material: str = "al6061"
-    fixed_facet: int = Field(ge=0)
-    load_facet: int = Field(ge=0)
-    force: tuple[float, float, float]
+    # the setup: supports and loads on faces from /faces ...
+    supports: list[SupportIn] | None = None
+    loads: list[LoadIn] | None = None
+    face_angle: float = Field(default=30.0, ge=1.0, le=80.0)  # the angle the face ids were made with
+    # ... or the simple form: one flat fixed facet, one flat loaded facet, one force
+    fixed_facet: int | None = Field(default=None, ge=0)
+    load_facet: int | None = Field(default=None, ge=0)
+    force: tuple[float, float, float] | None = None
     method: Literal["simp", "gyroid"] = "simp"
     resolution: int = Field(default=24, ge=12, le=48)
     target_mass_reduction: float = Field(default=0.4, ge=0.1, le=0.7)
@@ -179,6 +213,21 @@ class OptimizeRequest(BaseModel):
     # SIMP filter radius in mm (about the thinnest member); unset keeps the default of 1.6 voxels
     filter_radius_mm: float | None = Field(default=None, ge=0.1, le=200.0)
     min_safety_factor: float = Field(default=1.5, ge=1.0, le=10.0)
+
+    @model_validator(mode="after")
+    def _exactly_one_setup(self) -> "OptimizeRequest":
+        simple = [self.fixed_facet, self.load_facet, self.force]
+        uses_simple = any(v is not None for v in simple)
+        uses_faces = self.supports is not None or self.loads is not None
+        if uses_simple and uses_faces:
+            raise ValueError("give either supports and loads, or fixed_facet, load_facet and force, not both")
+        if uses_faces and not (self.supports and self.loads):
+            raise ValueError("give at least one support and at least one load")
+        if uses_simple and any(v is None for v in simple):
+            raise ValueError("fixed_facet, load_facet and force must all be given")
+        if not uses_simple and not uses_faces:
+            raise ValueError("no supports and loads given")
+        return self
 
 
 @dataclass
@@ -215,9 +264,17 @@ def _run_job(job: Job, req: OptimizeRequest) -> None:
         def progress(msg: str, frac: float) -> None:
             job.message, job.fraction = msg, frac
 
-        result = optimize(
-            mesh, get_material(req.material), req.fixed_facet, req.load_facet, req.force, params, progress
-        )
+        if req.supports is not None:
+            _, triangle_face = segment_faces(mesh, req.face_angle)
+            setup = Setup(
+                [Support(list(sp.faces), sp.fixed) for sp in req.supports],
+                [Load(list(ld.faces), ld.kind, ld.vector, ld.pressure) for ld in req.loads],
+            )
+            result = optimize_setup(mesh, get_material(req.material), setup, triangle_face, params, progress)
+        else:
+            result = optimize(
+                mesh, get_material(req.material), req.fixed_facet, req.load_facet, req.force, params, progress
+            )
         out_dir = DATA_DIR / "jobs"
         out_dir.mkdir(parents=True, exist_ok=True)
         out = out_dir / f"{job.id}.stl"
@@ -237,14 +294,29 @@ def start_optimize(req: OptimizeRequest, request: Request) -> dict:
         get_material(req.material)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    if all(abs(c) < 1e-9 for c in req.force):
-        raise HTTPException(400, "force must be non-zero")
-    if req.fixed_facet == req.load_facet:
-        raise HTTPException(400, "fixed and loaded faces must be different")
+    if req.supports is None:
+        if all(abs(c) < 1e-9 for c in req.force):
+            raise HTTPException(400, "force must be non-zero")
+        if req.fixed_facet == req.load_facet:
+            raise HTTPException(400, "fixed and loaded faces must be different")
+    else:
+        for k, sp in enumerate(req.supports, 1):
+            if not any(sp.fixed):
+                raise HTTPException(400, f"support {k} holds no direction")
+        for k, ld in enumerate(req.loads, 1):
+            amount = {"force": ld.vector, "moment": ld.vector, "pressure": (ld.pressure,)}[ld.kind]
+            if all(abs(c) < 1e-12 for c in amount):
+                raise HTTPException(400, f"load {k} is zero")
     if sum(j.status in ("queued", "running") for j in JOBS.values()) >= MAX_PENDING:
         raise HTTPException(503, "The server is busy with other jobs; try again in a few minutes.", headers={"Retry-After": "60"})
     # refuse jobs the solver could not finish in reasonable time, with advice, before they queue
-    est = estimate_size(repair_mesh(load_mesh(path))[0], req.resolution, MAX_ELEMENTS)
+    mesh = repair_mesh(load_mesh(path))[0]
+    if req.supports is not None:
+        n_faces = len(segment_faces(mesh, req.face_angle)[0])
+        used = [f for item in (*req.supports, *req.loads) for f in item.faces]
+        if max(used) >= n_faces:
+            raise HTTPException(400, f"face {max(used)} does not exist: the part has {n_faces} faces at {req.face_angle:g} degrees")
+    est = estimate_size(mesh, req.resolution, MAX_ELEMENTS)
     if est["elements"] > 1.05 * MAX_ELEMENTS:
         raise HTTPException(
             400,

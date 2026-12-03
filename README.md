@@ -11,7 +11,7 @@ Download **LightForge-Setup.exe** (or the portable zip) from [Releases](https://
 ## How it works
 
 1. **Analyse** the mesh (`trimesh`): watertightness, volume, mass, candidate mounting faces.
-2. **Set up** fixed and loaded faces, plus a material. You can do this by hand, or describe it in plain text and let an LLM fill in the form (optional).
+2. **Set up** supports and loads on any number of faces (flat faces, holes and curves are all picked by clicking), plus a material. Loads can be forces, pressures or torques; a support can hold every direction or act as a roller.
 3. **Baseline FEA**: voxel hex8 linear-elastic solver (`numpy` / `scipy`) gives the stress field.
 4. **Lightweight**: topology optimization (SIMP, minimum compliance under a volume limit) removes material where it carries little load. A stress-graded gyroid lattice is available as an alternative (`method="gyroid"`).
 5. **Verify**: re-run FEA and report mass reduction, stiffness-to-weight, peak von Mises stress and safety factor.
@@ -26,27 +26,27 @@ One measured comparison: 60x30x30 mm aluminium block, cantilever, 500 N end load
 | | Baseline | Gyroid lattice | Topology optimization (SIMP) |
 |---|---|---|---|
 | Mass reduction | n/a | 42.8% | 40.0% |
-| Stiffness (N/mm) | 56,268 | 14,209 | 33,696 |
-| Safety factor vs yield (p99) | 52.5 | 16.6 | 38.2 |
-| Stiffness per gram vs baseline | n/a | -55.8% | -0.2% |
-| Strength per gram vs baseline | n/a | -44.8% | +21.3% |
+| Stiffness (N/mm) | 56,337 | 14,340 | 34,326 |
+| Safety factor vs yield (p99) | 52.5 | 16.6 | 38.7 |
+| Stiffness per gram vs baseline | n/a | -55.5% | +1.5% |
+| Strength per gram vs baseline | n/a | -44.9% | +22.9% |
 
-Topology optimization keeps stiffness per gram about level and improves strength per gram by about 21%. The gyroid is lighter but clearly weaker per gram, so it is the secondary method. A shorter check at 16 voxels with thinner fixed slabs reached +2% stiffness per gram. Neither result shows a large stiffness-per-gram gain: for a stubby block under a single load, removing 40% of the mass costs roughly 40% of the stiffness.
+Topology optimization keeps stiffness per gram about level and improves strength per gram by about 23%. The gyroid is lighter but clearly weaker per gram, so it is the secondary method. A shorter check at 16 voxels with thinner fixed slabs reached +2% stiffness per gram. Neither result shows a large stiffness-per-gram gain: for a stubby block under a single load, removing 40% of the mass costs roughly 40% of the stiffness.
 
 The six built-in samples, each with its suggested setup, aluminium, 500 N, topology optimization, 40% mass target, 28 voxels, 25 iterations. Reproduce with `backend/.venv/Scripts/python samples/benchmark.py`; run times are the best of two runs on a 12-thread Windows laptop:
 
 | Sample | Mass cut | Stiffness kept | Strength per gram | Stiffness per gram | Run time |
 |---|---|---|---|---|---|
-| Block (cantilever) | 40% | 60% | +20% | +1% | 15 s |
-| Triangle (oblique load) | 40% | 47% | -15% | -21% | 9 s |
-| Diamond (diagonal squeeze) | 40% | 72% | +36% | +20% | 10 s |
-| Round bar (cantilever) | 40% | 81% | +50% | +35% | 3 s |
-| L-bracket (sideways pull) | 30% | 58% | -14% | -17% | 24 s |
-| I-beam (cantilever) | 40% | 55% | +1% | -8% | 5 s |
+| Block (cantilever) | 40% | 61% | +21% | +1% | 14 s |
+| Triangle (oblique load) | 40% | 47% | -20% | -21% | 9 s |
+| Diamond (diagonal squeeze) | 40% | 68% | +29% | +13% | 9 s |
+| Round bar (cantilever) | 40% | 82% | +50% | +37% | 3 s |
+| L-bracket (sideways pull) | 30% | 60% | -10% | -14% | 21 s |
+| I-beam (cantilever) | 40% | 55% | +0% | -8% | 5 s |
 
-The round bar and the diamond gain most. The triangle loses per gram: its load path runs through most of the material, so removing 40% costs more than it saves. The I-beam is already an efficient shape, so there is little to gain. The L-bracket could not take the full 40%: that design kept only 4% of the original stiffness and was rejected by the 25% stiffness floor, so the 30% attempt is the one reported. An earlier version of this table showed the bracket at 40% with 100% stiffness kept; that result does not reproduce, so it was removed.
+The round bar and the diamond gain most. The triangle loses per gram: its load path runs through most of the material, so removing 40% costs more than it saves. The I-beam is already an efficient shape, so there is little to gain. The L-bracket could not take the full 40%: that design kept only 4.5% of the original stiffness and was rejected by the 25% stiffness floor, so the 30% attempt is the one reported. An earlier version of this table showed the bracket at 40% with 100% stiffness kept; that result does not reproduce, so it was removed.
 
-Speed: the same 40% block at 28 voxels took 194 s before the solver was fixed and takes about 15 s now, with identical results. The slow part was a dense SVD inside the multigrid coarse solve that ran on every iteration. The solver now also reuses its numbering, matrix pattern and multigrid hierarchy between optimization iterations, starts each solve from the previous displacement, and solves to a looser tolerance (1e-4) inside the optimization loop only; the baseline and verification solves still use 1e-8. At 40 voxels a 16,000-element solve takes about 1 s, against 24 s for the sparse direct solver it replaced for models above 600 elements.
+Speed: the same 40% block at 28 voxels took 194 s before the solver was fixed and takes about 15 s now. The slow part was a dense SVD inside the multigrid coarse solve that ran on every iteration. The solver now also reuses its numbering, matrix pattern and multigrid hierarchy between optimization iterations, starts each solve from the previous displacement, and solves to a looser tolerance (1e-4) inside the optimization loop only; the baseline and verification solves still use 1e-8. At 40 voxels a 16,000-element solve takes about 1 s, against 24 s for the sparse direct solver it replaced for models above 600 elements.
 
 Minimum feature size: set `filter_radius_mm` (the "Smallest feature" box in the UI) to keep the thinnest member about the same when you change the resolution. Without it the filter is 1.6 voxels, so a finer grid allows thinner members. The radius cannot be finer than one voxel; the report says what was used (`filter_radius_mm`) and warns when it had to be raised.
 
@@ -60,9 +60,10 @@ What to expect: topology optimization helps most when the load path is not unifo
 | `POST /upload` | Upload STL/OBJ/PLY/3MF/OFF (50 MB max, millimetres). Returns `file_id`. |
 | `GET /analyze/{file_id}?material=` | Watertightness, volume, mass, and flat faces (candidates for fixed/load). |
 | `GET /estimate/{file_id}?resolution=` | Voxel elements a job at that resolution needs, the server limit, and the finest resolution that fits. |
+| `GET /faces/{file_id}?angle=30` | The part's faces (flat faces, holes, fillets) with id, kind, area and normal, and the face id of every triangle of `/mesh` (same order), for picking supports and loads. A lower angle splits faces joined through a fillet. |
 | `GET /mesh/{file_id}` | The repaired mesh as STL, for the viewer. |
 | `GET /samples`, `GET /samples/{id}` | The built-in sample shapes with suggested test setups, and their STL. |
-| `POST /optimize` | Start a job (fixed face, loaded face, force vector, method, resolution, target, optional `filter_radius_mm`). Returns `job_id`. |
+| `POST /optimize` | Start a job. The setup is `supports` (`faces`, optional `fixed: [x, y, z]`) and `loads` (`faces`, `kind` = `force` / `pressure` / `moment`, `vector` or `pressure`) using face ids from `/faces`, or the older single-face form (`fixed_facet`, `load_facet`, `force`). Plus method, resolution, target and optional `filter_radius_mm`. Returns `job_id`. |
 | `GET /jobs/{job_id}` | Status, progress message and, when done, the report. |
 | `GET /download/{job_id}` | The optimized STL. |
 

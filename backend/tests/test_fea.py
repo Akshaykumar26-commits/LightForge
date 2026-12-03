@@ -99,7 +99,7 @@ def test_assembled_pattern_matches_direct_assembly():
     load[:] = False
     load[-1, :, :] = True
     load |= boundary_nodes(solid) & (np.indices(load.shape)[2] == load.shape[2] - 1)  # something loaded
-    st = _build_structure(model, fixed, load, assembled=True)
+    st = _build_structure(model, np.repeat(fixed[..., None], 3, axis=-1), assembled=True)
     Ke = hex8_stiffness(70e3, 0.33, model.h)
     scale = 0.1 + rng.random(len(st.el))
     A = _assemble(st, Ke, scale)

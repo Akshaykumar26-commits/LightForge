@@ -1,7 +1,9 @@
 """Run topology optimization on the built-in samples with their suggested setups and print a table.
 
 Run from the repository root:  backend/.venv/Scripts/python samples/benchmark.py [resolution] [iterations]
-Uses aluminium, 500 N, a 40% mass-reduction target. These are the numbers in the README.
+Uses aluminium, 500 N, a 40% mass-reduction target. These are the numbers in the README. Supports and loads are
+placed the way the web UI places them: faces are found with `segment_faces`, and when several faces look the
+same way the load goes on the one farthest from the support.
 """
 import sys
 import time
@@ -11,28 +13,29 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "backend"))
 
-from app.geometry import repair_mesh  # noqa: E402
+from app.geometry import repair_mesh, segment_faces  # noqa: E402
 from app.materials import get_material  # noqa: E402
-from app.optimizer import OptimizeParams, optimize  # noqa: E402
+from app.optimizer import OptimizeParams, optimize_setup  # noqa: E402
 from app.samples import SAMPLES, build_sample  # noqa: E402
+from app.setup import Load, Setup, Support  # noqa: E402
 
 
-def closest_facet(mesh, normal, exclude=None):
+def closest_face(groups, normal, exclude=None, away_from=None):
     n = np.asarray(normal, float)
     n = n / np.linalg.norm(n)
-    best, score = -1, -2.0
-    for i in range(len(mesh.facets)):
-        if i == exclude or mesh.facets_area[i] < 0.01 * mesh.area:
-            continue  # only large flat faces are offered in the UI
-        d = float(mesh.facets_normal[i] @ n)
-        if d > score:
-            best, score = i, d
-    return best
+    scored = [(g, float(np.dot(g.normal, n))) for g in groups if g.kind == "planar" and g.id != exclude]
+    best = max([0.9] + [s for _, s in scored])
+    ties = [g for g, s in scored if s >= best - 0.02 and s > 0.9]
+    if not ties:
+        raise SystemExit("no flat face near the suggested normal")
+    if away_from is None:
+        return ties[0]  # groups arrive largest first
+    return max(ties, key=lambda g: np.linalg.norm(np.subtract(g.center, away_from.center)))
 
 
-def force_for(sample, mesh, load):
+def force_for(sample, load_face):
     if sample.direction == "into":
-        return tuple(-500.0 * c for c in mesh.facets_normal[load])
+        return tuple(-500.0 * c for c in load_face.normal)
     axis = {"X": 0, "Y": 1, "Z": 2}[sample.direction[1]]
     f = [0.0, 0.0, 0.0]
     f[axis] = -500.0 if sample.direction[0] == "-" else 500.0
@@ -46,10 +49,12 @@ if __name__ == "__main__":
     print(f"{'sample':10} {'time':>6} {'mass cut':>9} {'stiff kept':>11} {'str/g':>7} {'stiff/g':>8} {'SF':>7} passed")
     for sid, sample in SAMPLES.items():
         mesh, _ = repair_mesh(build_sample(sid))
-        fixed = closest_facet(mesh, sample.fixed_normal)
-        load = closest_facet(mesh, sample.load_normal, exclude=fixed)
+        groups, triangle_face = segment_faces(mesh)
+        support = closest_face(groups, sample.fixed_normal)
+        load = closest_face(groups, sample.load_normal, support.id, support)
+        setup = Setup([Support([support.id])], [Load([load.id], "force", force_for(sample, load))])
         t = time.time()
-        rep = optimize(mesh, get_material("al6061"), fixed, load, force_for(sample, mesh, load), params).report()
+        rep = optimize_setup(mesh, get_material("al6061"), setup, triangle_face, params).report()
         print(
             f"{sid:10} {time.time() - t:5.0f}s {rep['mass_reduction_pct']:8.1f}% {rep['stiffness_retained_pct']:10.0f}% "
             f"{rep['specific_strength_gain_pct']:+6.0f}% {rep['specific_stiffness_gain_pct']:+7.0f}% "

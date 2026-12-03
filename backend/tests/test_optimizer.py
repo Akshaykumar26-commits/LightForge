@@ -109,16 +109,21 @@ def test_simp_on_slender_beam_keeps_load_path_connected_and_warns():
 
 
 def test_stiffness_floor_rejects_degenerate_designs(block):
-    # uniform compression gives topology optimization nothing to exploit; a 40 % cut used to leave
-    # a hair-thin load path (about 5 % of the stiffness) that still "passed" on stress alone
+    # Uniform compression gives topology optimization little to exploit: a 40 % cut keeps only ~39 % of the
+    # stiffness. (With loads spread unevenly over edge nodes it used to collapse to a hair-thin load path
+    # of ~5 % that still "passed" on stress alone.) A design below the stiffness floor must be rejected.
     top = _facet_with_normal(block, [0, 0, 1])
     bottom = _facet_with_normal(block, [0, 0, -1])
-    params = OptimizeParams(method="simp", resolution=16, simp_iterations=10, target_mass_reduction=0.4)
+    floor = 0.5
+    params = OptimizeParams(
+        method="simp", resolution=16, simp_iterations=10, target_mass_reduction=0.4, min_stiffness_ratio=floor
+    )
     res = optimize(block, get_material("al6061"), bottom, top, (0, 0, -500.0), params)
     rep = res.report()
-    assert rep["passed"] is False or rep["stiffness_retained_pct"] >= 25.0
-    assert rep["stiffness_retained_pct"] >= 25.0 or any("closest" in w for w in rep["warnings"])
+    assert rep["passed"] is False or rep["stiffness_retained_pct"] >= 100 * floor
+    assert rep["stiffness_retained_pct"] >= 100 * floor or any("closest" in w for w in rep["warnings"])
     assert any("stiffness" in w for w in rep["warnings"])  # the rejected 40 % attempt is reported
+    assert rep["mass_reduction_pct"] < 40.0  # and a gentler cut was used instead
 
 
 def test_rejects_same_face_and_non_watertight(block):

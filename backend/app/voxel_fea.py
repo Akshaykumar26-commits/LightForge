@@ -145,14 +145,20 @@ def _node_ids(shape: tuple[int, int, int]) -> np.ndarray:
     return np.arange((nx + 1) * (ny + 1) * (nz + 1)).reshape(nx + 1, ny + 1, nz + 1)
 
 
-def boundary_nodes(solid: np.ndarray) -> np.ndarray:
-    """Bool (nx+1, ny+1, nz+1): nodes touching at least one solid element and one void/outside."""
+def node_solid_counts(solid: np.ndarray) -> np.ndarray:
+    """Int (nx+1, ny+1, nz+1): how many solid elements (0 to 8) touch each node."""
     nx, ny, nz = solid.shape
     padded = np.pad(solid, 1, constant_values=False)
     count = np.zeros((nx + 1, ny + 1, nz + 1), dtype=int)
     for di, dj, dk in product((0, 1), repeat=3):
         # element (i,j,k) touches node (i+di, j+dj, k+dk); padded index offset by 1
         count += padded[1 - di + 0 : 1 - di + nx + 1, 1 - dj : 1 - dj + ny + 1, 1 - dk : 1 - dk + nz + 1]
+    return count
+
+
+def boundary_nodes(solid: np.ndarray) -> np.ndarray:
+    """Bool (nx+1, ny+1, nz+1): nodes touching at least one solid element and one void/outside."""
+    count = node_solid_counts(solid)
     return (count > 0) & (count < 8)
 
 
@@ -172,7 +178,9 @@ class _Structure:
     edof: np.ndarray  # (n_el, 24) global dof numbers
     ndof: int
     free: np.ndarray  # free dof numbers
-    load_nodes: np.ndarray  # node numbers carrying the load
+    active_nodes: np.ndarray  # bool per node: touches at least one solid element
+    fixed: np.ndarray  # bool per dof: constrained
+    block3: bool  # every node with a free dof has all three free, so 3x3 block matrices apply
     # CSR pattern of the free-free stiffness matrix (only when the matrix is assembled)
     gather: np.ndarray | None = None  # indices into the flat per-element stiffness values
     starts: np.ndarray | None = None  # first entry of each distinct (row, col) in the gathered values
@@ -197,26 +205,16 @@ class SolveCache:
         self.fresh_iters = 0
         self.u_prev: np.ndarray | None = None
 
-    def structure(
-        self, model: VoxelModel, fixed_nodes: np.ndarray, load_nodes: np.ndarray, assembled: bool
-    ) -> _Structure:
-        key = (
-            model.solid.shape,
-            hash(model.solid.tobytes()),
-            hash(fixed_nodes.tobytes()),
-            hash(load_nodes.tobytes()),
-            assembled,
-        )
+    def structure(self, model: VoxelModel, fixed_mask: np.ndarray, assembled: bool) -> _Structure:
+        key = (model.solid.shape, hash(model.solid.tobytes()), hash(fixed_mask.tobytes()), assembled)
         if key != self._key or self.struct is None:
-            self.struct = _build_structure(model, fixed_nodes, load_nodes, assembled)
+            self.struct = _build_structure(model, fixed_mask, assembled)
             self._key = key
             self.ml, self.ml_age, self.fresh_iters, self.u_prev = None, 0, 0, None
         return self.struct
 
 
-def _build_structure(
-    model: VoxelModel, fixed_nodes: np.ndarray, load_nodes: np.ndarray, assembled: bool
-) -> _Structure:
+def _build_structure(model: VoxelModel, fixed_mask: np.ndarray, assembled: bool) -> _Structure:
     solid = model.solid
     ids = _node_ids(solid.shape)
     el = np.argwhere(solid)
@@ -235,15 +233,15 @@ def _build_structure(
     active_nodes[corner_ids.ravel()] = True
     active = np.repeat(active_nodes, 3)
 
-    fixed = np.repeat((fixed_nodes.ravel() & active_nodes), 3)
+    fixed = fixed_mask.reshape(-1) & active
     if not fixed.any():
         raise ValueError("no fixed nodes on the model: pick a face that touches the part")
-    load_mask = load_nodes.ravel() & active_nodes & ~fixed_nodes.ravel()
-    if not load_mask.any():
-        raise ValueError("no loaded nodes on the model: pick a different face")
 
-    free = np.nonzero(active & ~fixed)[0]
-    st = _Structure(el=el, edof=edof, ndof=ndof, free=free, load_nodes=np.nonzero(load_mask)[0])
+    free_mask = active & ~fixed
+    free = np.nonzero(free_mask)[0]
+    per_node = free_mask.reshape(-1, 3).sum(axis=1)
+    block3 = bool(np.all((per_node == 0) | (per_node == 3)))
+    st = _Structure(el=el, edof=edof, ndof=ndof, free=free, active_nodes=active_nodes, fixed=fixed, block3=block3)
     if not assembled:
         return st
 
@@ -301,12 +299,20 @@ def solve(
     max_iter: int = 20000,
     modulus_scale: np.ndarray | None = None,
     cache: SolveCache | None = None,
+    fixed_mask: np.ndarray | None = None,
+    nodal_forces: np.ndarray | None = None,
 ) -> FEAResult:
-    """Solve K u = f. `fixed_nodes`/`load_nodes` are bool arrays of shape (nx+1, ny+1, nz+1).
+    """Solve K u = f.
 
-    The total `force` (N) is spread equally over `load_nodes`. `modulus_scale` (nx, ny, nz)
-    optionally multiplies each element's stiffness (used by topology optimization). Pass the same
-    `cache` to repeated solves of one model to reuse the numbering, matrix pattern and AMG hierarchy.
+    Simple form: `fixed_nodes`/`load_nodes` are bool arrays of shape (nx+1, ny+1, nz+1); every dof of a
+    fixed node is held and the total `force` (N) is spread equally over `load_nodes`.
+    General form: `fixed_mask` (nx+1, ny+1, nz+1, 3) bool holds individual dofs and `nodal_forces`
+    (nx+1, ny+1, nz+1, 3) gives the force in N on every node (pressures, moments, several loads); then
+    `fixed_nodes`, `load_nodes` and `force` are ignored and may be None.
+
+    `modulus_scale` (nx, ny, nz) optionally multiplies each element's stiffness (used by topology
+    optimization). Pass the same `cache` to repeated solves of one model to reuse the numbering,
+    matrix pattern and AMG hierarchy.
     """
     solid = model.solid
     E = material.youngs_modulus / 1e6  # Pa -> MPa
@@ -319,14 +325,26 @@ def solve(
     use_amg = DIRECT_SOLVE_MAX_ELEMENTS < n_el <= AMG_MAX_ELEMENTS and _pyamg() is not None
     assembled = n_el <= DIRECT_SOLVE_MAX_ELEMENTS or use_amg
 
+    if fixed_mask is None:
+        fixed_mask = np.repeat(np.asarray(fixed_nodes, dtype=bool)[..., None], 3, axis=-1)
     cache = cache if cache is not None else SolveCache()
-    st = cache.structure(model, fixed_nodes, load_nodes, assembled)
+    st = cache.structure(model, fixed_mask, assembled)
     el, edof, ndof, free = st.el, st.edof, st.ndof, st.free
     scale = np.ones(n_el) if modulus_scale is None else modulus_scale[el[:, 0], el[:, 1], el[:, 2]]
 
     f = np.zeros(ndof)
-    for axis in range(3):
-        f[3 * st.load_nodes + axis] = force[axis] / len(st.load_nodes)
+    if nodal_forces is not None:
+        f[:] = np.asarray(nodal_forces, dtype=float).reshape(-1)
+        f[~np.repeat(st.active_nodes, 3) | st.fixed] = 0.0  # forces on held or absent nodes do nothing
+    else:
+        fixed_node = st.fixed.reshape(-1, 3).all(axis=1)
+        load_mask = np.asarray(load_nodes, dtype=bool).ravel() & st.active_nodes & ~fixed_node
+        n_load = int(load_mask.sum())
+        if n_load:
+            for axis in range(3):
+                f[3 * np.nonzero(load_mask)[0] + axis] = force[axis] / n_load
+    if not f.any():
+        raise ValueError("no loaded nodes on the model: pick a different face")
 
     u = np.zeros(ndof)
     converged = True
@@ -377,7 +395,10 @@ def solve(
     energy[el[:, 0], el[:, 1], el[:, 2]] = ((ue @ Ke) * ue).sum(axis=1)
 
     compliance = float(f @ u)
-    f_total = float(np.linalg.norm(force))
+    # reference force for the stiffness figure: the sum of the nodal force magnitudes. For one force
+    # spread over a face this is |F|, so F^2 / compliance is the usual N/mm; for pressures and moments it
+    # is a consistent scale, which is what comparing a design with the original needs.
+    f_total = float(np.linalg.norm(f.reshape(-1, 3), axis=1).sum())
     umag = np.linalg.norm(u.reshape(-1, 3), axis=1)
     return FEAResult(
         max_von_mises=float(vm.max()),
@@ -403,8 +424,9 @@ def _amg_cg(
     """CG preconditioned by smoothed-aggregation AMG (rigid-body near-nullspace)."""
     pyamg = _pyamg()
     x0 = cache.u_prev[st.free] if cache.u_prev is not None else None
-    # 3x3 nodal blocks (free dofs come in complete node triples): block smoothing and node-based coarsening
-    Kff = Kff.tobsr(blocksize=(3, 3))
+    if st.block3:
+        # 3x3 nodal blocks (free dofs come in complete node triples): block smoothing and node-based coarsening
+        Kff = Kff.tobsr(blocksize=(3, 3))
 
     def build() -> None:
         # coarse_solver="splu": pyamg's default pseudo-inverse is a dense SVD that dominated run time
