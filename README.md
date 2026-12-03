@@ -55,6 +55,7 @@ What to expect: topology optimization helps most when the load path is not unifo
 |---|---|
 | `POST /upload` | Upload STL/OBJ/PLY/3MF/OFF (50 MB max, millimetres). Returns `file_id`. |
 | `GET /analyze/{file_id}?material=` | Watertightness, volume, mass, and flat faces (candidates for fixed/load). |
+| `GET /estimate/{file_id}?resolution=` | Voxel elements a job at that resolution needs, the server limit, and the finest resolution that fits. |
 | `GET /mesh/{file_id}` | The repaired mesh as STL, for the viewer. |
 | `GET /samples`, `GET /samples/{id}` | The built-in sample shapes with suggested test setups, and their STL. |
 | `POST /optimize` | Start a job (fixed face, loaded face, force vector, method, resolution, target, optional `filter_radius_mm`). Returns `job_id`. |
@@ -114,6 +115,11 @@ Open http://localhost:7860: the image builds the web UI and serves it together w
 | `LIGHTFORGE_MAX_UPLOAD_MB` | `50` | Largest accepted upload |
 | `LIGHTFORGE_STATIC_DIR` | unset | A built `frontend/dist` to serve at `/` (set in the image) |
 | `PORT` | `7860` | Port inside the container |
+| `LIGHTFORGE_MAX_ELEMENTS` | `60000` | Largest voxel model a job may need; bigger jobs are refused with the resolution that fits |
+| `LIGHTFORGE_MAX_PENDING` | `6` | Queued plus running jobs before new ones get `503` |
+| `LIGHTFORGE_UPLOADS_PER_HOUR`, `LIGHTFORGE_JOBS_PER_HOUR` | `60`, `20` | Per-client limits (`429` with `Retry-After`); `0` turns one off |
+| `LIGHTFORGE_TRUSTED_PROXIES` | `0` (`1` in the image) | Number of reverse proxies in front, so the client address is read from `X-Forwarded-For`; leave at `0` if the server is exposed directly |
+| `LIGHTFORGE_RETENTION_HOURS` | `6` | Uploads and results older than this are deleted |
 
 GitHub Actions (`.github/workflows/ci.yml`) runs the backend tests, builds the frontend and builds and smoke-tests this image on every pull request.
 

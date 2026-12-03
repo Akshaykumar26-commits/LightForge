@@ -40,6 +40,9 @@ export const downloadUrl = (jobId) => `${API}/download/${jobId}`;
 /** Built-in sample parts, each with a suggested fixed face, load face and force direction. */
 export const getSamples = () => fetch(`${API}/samples`).then(json);
 
+export const getEstimate = (fileId, resolution) =>
+  fetch(`${API}/estimate/${fileId}?resolution=${resolution}`).then(json);
+
 /** Download a sample as a File so it goes through the same upload path as a user's own part. */
 export async function fetchSample(id) {
   const res = await fetch(`${API}/samples/${encodeURIComponent(id)}`);

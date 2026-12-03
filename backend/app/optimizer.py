@@ -37,6 +37,7 @@ class OptimizeParams:
     cell_fraction: float = 0.25  # gyroid cell size as a fraction of the longest side
     min_safety_factor: float = 1.5  # yield / p99 von Mises
     min_stiffness_ratio: float = 0.25  # reject designs that keep less than this share of the original stiffness
+    max_elements: int | None = None  # refuse models with more voxel elements than this (None: no limit)
 
 
 MIN_FILTER_VOXELS = 1.0  # a smaller filter does nothing on this grid and lets checkerboards through
@@ -58,6 +59,21 @@ def effective_filter_radius(params: OptimizeParams, h: float) -> tuple[float, st
             f"using {h:.2f} mm. Increase the resolution to resolve finer members."
         )
     return radius, None
+
+
+def estimate_size(mesh: trimesh.Trimesh, resolution: int, max_elements: int | None = None) -> dict:
+    """Voxel count a job would need, and the finest resolution that stays under `max_elements`.
+
+    Counts the part's volume in voxels, so it is within a few percent of the real voxelization.
+    """
+    h = pitch_for_resolution(mesh, resolution)
+    volume = float(mesh.volume) if mesh.is_watertight and mesh.volume > 0 else float(np.prod(mesh.extents))
+    elements = int(round(volume / h**3))
+    out = {"resolution": resolution, "voxel_size_mm": h, "elements": elements, "max_elements": max_elements}
+    if max_elements:
+        out["max_resolution"] = max(int(max(mesh.extents) * (max_elements / volume) ** (1.0 / 3.0)), 1)
+        out["fits"] = elements <= max_elements
+    return out
 
 
 @dataclass
@@ -320,6 +336,12 @@ def optimize(
     h = pitch_for_resolution(mesh, params.resolution)
     say("voxelizing", 0.05)
     model = voxelize(mesh, h)
+    n_elements = int(model.solid.sum())
+    if params.max_elements and n_elements > params.max_elements:
+        raise ValueError(
+            f"At this resolution the part needs {n_elements:,} voxel elements, more than the {params.max_elements:,} "
+            "this server solves. Lower the resolution."
+        )
     pts = node_coordinates(model).reshape(-1, 3)
     shape_n = tuple(s + 1 for s in model.shape)
 
