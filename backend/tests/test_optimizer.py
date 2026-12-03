@@ -59,6 +59,42 @@ def test_optimize_cantilever_block_reduces_mass_and_is_checked(block):
     assert rep["optimized"]["stiffness_n_per_mm"] <= rep["baseline"]["stiffness_n_per_mm"] * 1.02
 
 
+def test_simp_on_slender_beam_keeps_load_path_connected_and_warns():
+    # regression: at coarse resolution the 10 mm section is ~2 voxels, SIMP used to split the beam
+    # in two, dropping the loaded end and failing verification on every retry
+    beam = trimesh.creation.box(extents=(100, 10, 10))
+    beam.apply_translation(-beam.bounds[0])
+    fixed = _facet_with_normal(beam, [-1, 0, 0])
+    load = _facet_with_normal(beam, [1, 0, 0])
+    params = OptimizeParams(method="simp", resolution=24, simp_iterations=12, target_mass_reduction=0.4)
+    res = optimize(beam, get_material("al6061"), fixed, load, (0, 0, -200.0), params)
+    rep = res.report()
+    assert res.best.fea.converged and res.best.fea.stiffness > 0
+    assert np.isfinite(res.best.fea.stiffness) and res.best.fea.compliance > 0
+    assert rep["optimized"]["mass_g"] <= rep["baseline"]["mass_g"]
+    assert any("voxels across" in w for w in rep["warnings"])
+    # the design must carry the load: fixed and loaded ends in one connected piece
+    from scipy import ndimage
+
+    _, n_parts = ndimage.label(res.best.solid)
+    assert n_parts == 1
+    # and be physically sensible: not wildly stronger-per-gram than the solid beam
+    assert rep["specific_strength_gain_pct"] < 200
+
+
+def test_stiffness_floor_rejects_degenerate_designs(block):
+    # uniform compression gives topology optimization nothing to exploit; a 40 % cut used to leave
+    # a hair-thin load path (about 5 % of the stiffness) that still "passed" on stress alone
+    top = _facet_with_normal(block, [0, 0, 1])
+    bottom = _facet_with_normal(block, [0, 0, -1])
+    params = OptimizeParams(method="simp", resolution=16, simp_iterations=10, target_mass_reduction=0.4)
+    res = optimize(block, get_material("al6061"), bottom, top, (0, 0, -500.0), params)
+    rep = res.report()
+    assert rep["passed"] is False or rep["stiffness_retained_pct"] >= 25.0
+    assert rep["stiffness_retained_pct"] >= 25.0 or any("closest" in w for w in rep["warnings"])
+    assert any("stiffness" in w for w in rep["warnings"])  # the rejected 40 % attempt is reported
+
+
 def test_rejects_same_face_and_non_watertight(block):
     fixed = _facet_with_normal(block, [-1, 0, 0])
     with pytest.raises(ValueError):

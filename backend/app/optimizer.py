@@ -34,6 +34,7 @@ class OptimizeParams:
     bc_keep_voxels: float = 3.0  # solid slab kept around fixed / loaded faces
     cell_fraction: float = 0.25  # gyroid cell size as a fraction of the longest side
     min_safety_factor: float = 1.5  # yield / p99 von Mises
+    min_stiffness_ratio: float = 0.25  # reject designs that keep less than this share of the original stiffness
 
 
 @dataclass
@@ -81,6 +82,7 @@ class OptimizeResult:
                 "safety_factor": self.best.safety_factor,
             },
             "mass_reduction_pct": 100.0 * (1 - self.best.mass_g / self.baseline_mass_g),
+            "stiffness_retained_pct": 100.0 * o.stiffness / b.stiffness,
             "specific_stiffness_gain_pct": 100.0 * (spec_opt / spec_base - 1),
             # load capacity before yield scales with the safety factor, so SF per gram is strength-to-weight
             "specific_strength_gain_pct": 100.0
@@ -98,6 +100,10 @@ class OptimizeResult:
             ],
             "warnings": self.warnings,
         }
+
+
+def _facet_center(mesh: trimesh.Trimesh, facet: int) -> list[float]:
+    return [float(x) for x in mesh.triangles_center[mesh.facets[facet]].mean(axis=0)]
 
 
 def _p99(res: FEAResult) -> float:
@@ -167,19 +173,22 @@ def simp_design(
     fixed: np.ndarray,
     load: np.ndarray,
     force: tuple[float, float, float],
-    keep: np.ndarray,
+    keep_fixed: np.ndarray,
+    keep_load: np.ndarray,
     target_reduction: float,
     params: OptimizeParams,
     progress: Callable[[str, float], None] | None = None,
 ) -> np.ndarray:
     """Minimum-compliance topology optimization (SIMP + density filter + OC update).
 
-    Returns a binary occupancy grid with exactly the requested volume (BC slabs stay solid).
+    Returns a binary occupancy grid. BC slabs stay solid. The volume matches the target unless
+    the fixed and loaded ends would be disconnected, in which case material is added back until
+    they connect (so the result never has more mass than needed to carry the load path).
     """
     domain = model.solid
     n_domain = int(domain.sum())
     vf = 1.0 - target_reduction
-    passive = keep & domain
+    passive = (keep_fixed | keep_load) & domain
     emin, p = 1e-4, params.penal
     sigma = params.filter_radius_voxels / 2.0
     dom_f = domain.astype(float)
@@ -224,12 +233,32 @@ def simp_design(
 
     # binarize to exactly the target volume; passive slabs always solid
     free_idx = np.argwhere(domain & ~passive)
-    k = max(int(round(vf * n_domain)) - int(passive.sum()), 0)
     values = xphys[free_idx[:, 0], free_idx[:, 1], free_idx[:, 2]]
-    chosen = free_idx[np.argsort(-values)[:k]]
-    out = passive.copy()
-    out[chosen[:, 0], chosen[:, 1], chosen[:, 2]] = True
-    return _largest_component(out)
+    ranked = free_idx[np.argsort(-values)]
+    k0 = max(int(round(vf * n_domain)) - int(passive.sum()), 0)
+    step = max(1, n_domain // 100)
+
+    def build(k: int) -> tuple[np.ndarray, bool]:
+        out = passive.copy()
+        chosen = ranked[:k]
+        out[chosen[:, 0], chosen[:, 1], chosen[:, 2]] = True
+        labels, _ = ndimage.label(out)
+        fixed_labels = set(np.unique(labels[keep_fixed & out])) - {0}
+        load_labels = set(np.unique(labels[keep_load & out])) - {0}
+        common = fixed_labels & load_labels
+        if not common:
+            return out, False
+        # drop floating fragments: keep only the component that carries the load path
+        return np.isin(labels, list(common)), True
+
+    k = k0
+    while True:
+        out, connected = build(k)
+        if connected:
+            return out
+        if k >= len(ranked):
+            return out  # everything is solid and still not connected: the BC faces are not linked
+        k = min(k + step, len(ranked))
 
 
 def solid_to_mesh(solid: np.ndarray, h: float, origin: np.ndarray) -> trimesh.Trimesh:
@@ -285,10 +314,19 @@ def optimize(
         np.stack(np.meshgrid(*[np.arange(s) for s in model.shape], indexing="ij"), axis=-1) + 0.5
     ) * h + model.origin
     flat = centres.reshape(-1, 3)
-    keep_tol = params.bc_keep_voxels * h
-    keep = (
-        face_region_mask(mesh, fixed_facet, flat, keep_tol) | face_region_mask(mesh, load_facet, flat, keep_tol)
-    ).reshape(model.shape)
+    # BC slabs must stay thin relative to the gap between the two faces, or nothing is left to design
+    gap = float(np.linalg.norm(np.array(_facet_center(mesh, fixed_facet)) - np.array(_facet_center(mesh, load_facet))))
+    keep_voxels = min(params.bc_keep_voxels, max(1.0, 0.12 * gap / h))
+    keep_tol = keep_voxels * h
+    keep_fixed = face_region_mask(mesh, fixed_facet, flat, keep_tol).reshape(model.shape)
+    keep_load = face_region_mask(mesh, load_facet, flat, keep_tol).reshape(model.shape)
+    keep = keep_fixed | keep_load
+    thinnest = float(min(mesh.extents)) / h
+    if thinnest < 6:
+        warnings.append(
+            f"The part is only {thinnest:.1f} voxels across at its thinnest. "
+            "Increase the resolution for a meaningful design."
+        )
 
     say("baseline FEA", 0.15)
     fx, ld = bcs(model.solid)
@@ -307,7 +345,7 @@ def optimize(
         if params.method == "gyroid":
             solid2 = build_lightweight(model, base.von_mises, keep, target, params, cell_mm)
         elif params.method == "simp":
-            solid2 = simp_design(model, material, fx, ld, force, keep, target, params, progress)
+            solid2 = simp_design(model, material, fx, ld, force, keep_fixed & model.solid, keep_load & model.solid, target, params, progress)
         else:
             raise ValueError(f"unknown method '{params.method}', use 'simp' or 'gyroid'")
         m2 = VoxelModel(solid=solid2, origin=model.origin, h=h)
@@ -317,18 +355,44 @@ def optimize(
         except ValueError as exc:
             warnings.append(f"attempt at {target:.0%} reduction failed: {exc}")
             continue
+        # a disconnected or singular design gives negative compliance and absurd displacements:
+        # reject it instead of letting tiny stresses make it look safe
+        limit = 10.0 * float(max(mesh.extents))
+        if (
+            not np.isfinite(fea2.stiffness)
+            or fea2.compliance <= 0
+            or not np.isfinite(fea2.max_displacement)
+            or fea2.max_displacement > limit
+        ):
+            warnings.append(f"attempt at {target:.0%} reduction gave a non-physical result (disconnected design); skipped")
+            continue
         mass2 = _mass_g(m2.volume_mm3, material)
         sf2 = material.yield_strength / 1e6 / max(_p99(fea2), 1e-12)
-        att = Attempt(target, solid2, fea2, mass2, sf2, sf2 >= params.min_safety_factor and fea2.converged)
+        stiff_ok = fea2.stiffness >= params.min_stiffness_ratio * base.stiffness
+        att = Attempt(
+            target, solid2, fea2, mass2, sf2, sf2 >= params.min_safety_factor and stiff_ok and fea2.converged
+        )
         attempts.append(att)
+        if not stiff_ok:
+            warnings.append(
+                f"attempt at {target:.0%} reduction kept only {100 * fea2.stiffness / base.stiffness:.1f}% "
+                f"of the original stiffness (limit {params.min_stiffness_ratio:.0%}); trying less"
+            )
         if att.passed:
             best = att
             break
     if not attempts:
         raise RuntimeError("could not build a valid lightweight design; see warnings: " + "; ".join(warnings))
     if best is None:
-        best = max(attempts, key=lambda a: a.safety_factor)
-        warnings.append("no attempt met the minimum safety factor; returning the strongest attempt")
+        # return the attempt closest to meeting both limits
+        def closeness(a: Attempt) -> float:
+            return min(
+                a.safety_factor / params.min_safety_factor,
+                a.fea.stiffness / (params.min_stiffness_ratio * base.stiffness),
+            )
+
+        best = max(attempts, key=closeness)
+        warnings.append("no attempt met the safety-factor and stiffness limits; showing the closest one")
 
     say("meshing", 0.9)
     out_mesh = solid_to_mesh(best.solid, h, model.origin)

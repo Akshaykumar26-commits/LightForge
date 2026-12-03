@@ -11,8 +11,91 @@ from app.materials import get_material
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "DATA_DIR", tmp_path)
     monkeypatch.setattr(main, "UPLOAD_DIR", tmp_path / "uploads")
     return TestClient(main.app)
+
+
+@pytest.fixture()
+def block_id(client, tmp_path) -> str:
+    m = trimesh.creation.box(extents=(60, 30, 30))
+    p = tmp_path / "block.stl"
+    m.export(p)
+    with open(p, "rb") as f:
+        return client.post("/upload", files={"file": ("block.stl", f, "model/stl")}).json()["file_id"]
+
+
+def _end_faces(client, file_id):
+    faces = client.get(f"/analyze/{file_id}").json()["flat_faces"]
+    by_x = {round(f["normal"][0]): f["index"] for f in faces if abs(f["normal"][0]) > 0.9}
+    return by_x[-1], by_x[1]  # fixed at -X end, loaded at +X end
+
+
+def _wait(client, job_id, timeout=180):
+    import time
+
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        body = client.get(f"/jobs/{job_id}").json()
+        if body["status"] in ("done", "error"):
+            return body
+        time.sleep(0.5)
+    raise AssertionError("job timed out")
+
+
+def test_mesh_endpoint_returns_stl(client, block_id):
+    r = client.get(f"/mesh/{block_id}")
+    assert r.status_code == 200
+    mesh = trimesh.load(trimesh.util.wrap_as_stream(r.content), file_type="stl")
+    assert mesh.volume == pytest.approx(54000.0, rel=1e-6)
+
+
+def test_optimize_job_end_to_end(client, block_id):
+    fixed, load = _end_faces(client, block_id)
+    r = client.post(
+        "/optimize",
+        json={
+            "file_id": block_id,
+            "material": "al6061",
+            "fixed_facet": fixed,
+            "load_facet": load,
+            "force": [0, 0, -500],
+            "method": "gyroid",
+            "resolution": 24,
+        },
+    )
+    assert r.status_code == 202
+    job_id = r.json()["job_id"]
+    body = _wait(client, job_id)
+    assert body["status"] == "done", body["error"]
+    assert body["report"]["passed"] is True
+    assert body["report"]["mass_reduction_pct"] > 15
+    dl = client.get(f"/download/{job_id}")
+    assert dl.status_code == 200
+    out = trimesh.load(trimesh.util.wrap_as_stream(dl.content), file_type="stl")
+    assert out.is_watertight and out.volume < 54000.0
+
+
+def test_optimize_rejects_bad_requests(client, block_id):
+    fixed, load = _end_faces(client, block_id)
+    base = {"file_id": block_id, "fixed_facet": fixed, "load_facet": load, "force": [0, 0, -1]}
+    assert client.post("/optimize", json={**base, "load_facet": fixed}).status_code == 400
+    assert client.post("/optimize", json={**base, "force": [0, 0, 0]}).status_code == 400
+    assert client.post("/optimize", json={**base, "material": "unobtainium"}).status_code == 400
+    assert client.post("/optimize", json={**base, "resolution": 500}).status_code == 422
+    assert client.post("/optimize", json={**base, "file_id": "deadbeef"}).status_code == 404
+
+
+def test_job_errors_are_reported_not_raised(client, block_id):
+    # facet index out of range passes request validation but fails inside the worker
+    r = client.post(
+        "/optimize",
+        json={"file_id": block_id, "fixed_facet": 998, "load_facet": 999, "force": [0, 0, -1], "method": "gyroid"},
+    )
+    body = _wait(client, r.json()["job_id"])
+    assert body["status"] == "error" and "out of range" in body["error"]
+    assert client.get("/download/" + r.json()["job_id"]).status_code == 409
+    assert client.get("/jobs/nope").status_code == 404
 
 
 @pytest.fixture()

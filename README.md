@@ -32,6 +32,25 @@ Topology optimization keeps stiffness per gram about level and improves strength
 Speed: SIMP at 24 voxels took about 4 minutes for 40 iterations. Higher resolutions are much slower until the solver is optimized.
 
 
+What to expect: topology optimization helps most when the load path is not uniform (bending, a bracket). Under uniform compression there is little to remove, and the optimizer will say so by returning a smaller mass cut than requested. A design must keep at least 25% of the original stiffness and a safety factor of 1.5 to count as passed.
+
+## API
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /upload` | Upload STL/OBJ/PLY/3MF/OFF (50 MB max, millimetres). Returns `file_id`. |
+| `GET /analyze/{file_id}?material=` | Watertightness, volume, mass, and flat faces (candidates for fixed/load). |
+| `GET /mesh/{file_id}` | The repaired mesh as STL, for the viewer. |
+| `POST /optimize` | Start a job (fixed face, loaded face, force vector, method, resolution, target). Returns `job_id`. |
+| `GET /jobs/{job_id}` | Status, progress message and, when done, the report. |
+| `GET /download/{job_id}` | The optimized STL. |
+
+Jobs run one at a time in memory, so restarting the backend drops them. Interactive docs are at `http://127.0.0.1:8000/docs`.
+
+## Run the app
+
+Backend (port 8000) and frontend (port 5173) in two terminals, see below. Open http://127.0.0.1:5173, click "Try sample block", pick the fixed and loaded faces by clicking the dots, and press "Make it lighter".
+
 ## Layout
 
 ```
@@ -50,6 +69,16 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload
 pytest
 ```
+
+## Run the frontend
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+Set `VITE_API_URL` if the backend is not on `http://127.0.0.1:8000`.
 
 ## License
 
