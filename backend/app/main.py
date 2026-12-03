@@ -11,9 +11,10 @@ from typing import Literal
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
+from . import __version__
 from .geometry import analyse, load_mesh, repair_mesh
 from .materials import MATERIALS, get_material
 from .limits import RateLimiter, client_ip, remove_older_than
@@ -48,7 +49,7 @@ RETENTION_S = float(os.environ.get("LIGHTFORGE_RETENTION_HOURS", "6")) * 3600
 UPLOAD_LIMITER = RateLimiter(int(os.environ.get("LIGHTFORGE_UPLOADS_PER_HOUR", "60")), 3600)
 JOB_LIMITER = RateLimiter(int(os.environ.get("LIGHTFORGE_JOBS_PER_HOUR", "20")), 3600)
 
-app = FastAPI(title="LightForge", version="0.1.0")
+app = FastAPI(title="LightForge", version=__version__)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
@@ -83,8 +84,9 @@ def _sweep() -> None:
 
 
 @app.get("/health")
-def health() -> dict:
-    return {"status": "ok"}
+def health() -> JSONResponse:
+    # the header lets the desktop launcher tell a running LightForge from some other program on the port
+    return JSONResponse({"status": "ok", "version": __version__}, headers={"X-Service": "lightforge"})
 
 
 @app.get("/materials")

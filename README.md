@@ -4,6 +4,10 @@ Upload a 3D part (STL/OBJ), let the app analyse it, and get back a lighter versi
 
 > Status: early development. This is a design aid, not engineering certification. Linear-elastic, single static load case, voxel-resolution accuracy.
 
+## Install on Windows (no setup needed)
+
+Download **LightForge-Setup.exe** (or the portable zip) from [Releases](https://github.com/Akshaykumar26-commits/LightForge/releases), run it, and start LightForge: it opens in your browser and works without an internet connection. Details, the SmartScreen warning and uninstall steps are in [docs/INSTALL.md](docs/INSTALL.md). Developers can run it from source (below) or rebuild the installer with `packaging/build.ps1`.
+
 ## How it works
 
 1. **Analyse** the mesh (`trimesh`): watertightness, volume, mass, candidate mounting faces.
