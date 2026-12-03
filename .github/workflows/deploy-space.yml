@@ -1,0 +1,42 @@
+name: Deploy to Hugging Face
+
+# Publishes main to a Hugging Face Space (Docker SDK) after every merge.
+# Does nothing until you set the repository variable HF_SPACE (e.g. "your-name/lightforge") and the
+# secret HF_TOKEN (a Hugging Face access token with write access). See docs/DEPLOY.md.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Push to the Space
+        env:
+          HF_SPACE: ${{ vars.HF_SPACE }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          if [ -z "$HF_SPACE" ] || [ -z "$HF_TOKEN" ]; then
+            echo "HF_SPACE and/or HF_TOKEN not set: skipping deployment (see docs/DEPLOY.md)."
+            exit 0
+          fi
+          git clone --depth 1 "https://user:${HF_TOKEN}@huggingface.co/spaces/${HF_SPACE}" space
+          # replace everything except the Space's own git data with what the image needs
+          find space -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp Dockerfile .dockerignore LICENSE space/
+          cp -r backend frontend space/
+          rm -rf space/backend/tests space/backend/.venv space/backend/data space/frontend/node_modules space/frontend/dist
+          cp deploy/huggingface/README.md space/README.md
+          cd space
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "The Space is already up to date."
+          else
+            git commit -m "Deploy ${GITHUB_SHA::7} from GitHub"
+            git push
+          fi

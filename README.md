@@ -123,6 +123,11 @@ Open http://localhost:7860: the image builds the web UI and serves it together w
 
 GitHub Actions (`.github/workflows/ci.yml`) runs the backend tests, builds the frontend and builds and smoke-tests this image on every pull request.
 
+## More documentation
+
+- [docs/DEPLOY.md](docs/DEPLOY.md): putting it online (free Hugging Face Space, other hosts).
+- [docs/roadmap.md](docs/roadmap.md): what exists, what is missing compared with commercial tools, and what comes next.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
