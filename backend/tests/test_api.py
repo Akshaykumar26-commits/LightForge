@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import numpy as np
 import pytest
 import trimesh
 from fastapi.testclient import TestClient
@@ -412,3 +413,35 @@ def test_a_running_job_stops_when_cancelled(client, block_id):
     assert final["status"] == "cancelled" and final["report"] is None
     assert len(final["history"]) < 80  # it did not run to the end
     assert client.get(f"/download/{job}").status_code == 409
+
+
+def test_result_fields_for_the_stress_and_displacement_views(client, block_id):
+    job = client.post("/optimize", json=_simp_body(client, block_id)).json()["job_id"]
+    done = _wait(client, job)
+    assert done["status"] == "done", done["error"]
+
+    def triangles(content):
+        return len(trimesh.load(trimesh.util.wrap_as_stream(content), file_type="stl").faces)
+
+    n_opt = triangles(client.get(f"/download/{job}").content)
+    n_orig = triangles(client.get(f"/mesh/{block_id}").content)
+    vm = client.get(f"/jobs/{job}/field", params={"target": "optimized", "name": "von_mises"})
+    assert vm.status_code == 200 and len(vm.content) == 3 * n_opt * 4  # float32 per triangle corner
+    values = np.frombuffer(vm.content, dtype="<f4")
+    assert np.all(np.isfinite(values)) and values.max() > 0
+    assert float(vm.headers["x-min"]) <= float(vm.headers["x-p99"]) <= float(vm.headers["x-max"])
+    orig = client.get(f"/jobs/{job}/field", params={"target": "original", "name": "von_mises"})
+    assert len(orig.content) == 3 * n_orig * 4
+    deform = client.get(f"/jobs/{job}/field", params={"name": "deform"})
+    assert len(deform.content) == 3 * 3 * n_opt * 4
+    disp = client.get(f"/jobs/{job}/field", params={"name": "displacement"})
+    reported = done["report"]["optimized"]["max_displacement_mm"]
+    assert 0.3 * reported < float(disp.headers["x-max"]) < 1.05 * reported  # sampled on the surface, so a little below the nodal peak
+
+
+def test_result_fields_need_a_finished_job_and_a_known_name(client):
+    main.JOBS["busy"] = main.Job(id="busy", status="running")
+    assert client.get("/jobs/busy/field").status_code == 409
+    assert client.get("/jobs/nope/field").status_code == 404
+    assert client.get("/jobs/busy/field", params={"name": "heat"}).status_code == 422
+    assert client.get("/jobs/busy/field", params={"target": "both"}).status_code == 422

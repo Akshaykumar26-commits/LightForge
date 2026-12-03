@@ -39,6 +39,25 @@ export const getJob = (id) => fetch(`${API}/jobs/${id}`).then(json);
 
 export const previewUrl = (id, version) => `${API}/jobs/${id}/preview?v=${version}`;
 
+/** Stress (MPa), displacement (mm) or displacement vectors on a result's surface: one float per STL corner. */
+export async function fetchField(jobId, target, name) {
+  const res = await fetch(`${API}/jobs/${jobId}/field?target=${target}&name=${name}`);
+  if (!res.ok) {
+    let detail = res.statusText;
+    try {
+      detail = (await res.json()).detail ?? detail;
+    } catch {
+      /* keep statusText */
+    }
+    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+  }
+  const header = (k) => Number(res.headers.get(k));
+  return {
+    values: new Float32Array(await res.arrayBuffer()),
+    stats: { min: header("X-Min"), p99: header("X-P99"), max: header("X-Max") },
+  };
+}
+
 export const cancelJob = (id) => fetch(`${API}/jobs/${id}/cancel`, { method: "POST" }).then(json);
 
 export const meshUrl = (fileId) => `${API}/mesh/${fileId}`;

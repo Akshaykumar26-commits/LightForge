@@ -165,3 +165,11 @@ button.link { background: none; border: 0; padding: 0; color: var(--accent); fon
 .plot .key { display: inline-block; width: 10px; height: 3px; margin: 0 2px 2px 0; vertical-align: middle; }
 .plot .key.compliance { background: var(--accent); }
 .plot .key.solid { background: var(--good); }
+
+/* stress and displacement views */
+.toolbar { max-width: calc(100% - 28px); flex-wrap: wrap; justify-content: center; }
+.field-panel { position: absolute; top: 104px; left: 14px; z-index: 2; width: 250px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px 4px; }
+.field-panel .segmented { margin-bottom: 8px; }
+.field-panel label { margin-bottom: 6px; }
+.legend { height: 12px; border-radius: 3px; border: 1px solid var(--line); }
+.legend-labels { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin: 3px 0 6px; }

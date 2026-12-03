@@ -62,6 +62,7 @@ class FEAResult:
     volume_mm3: float
     converged: bool
     energy: np.ndarray | None = None  # (nx, ny, nz) element strain energy x2
+    displacement: np.ndarray | None = None  # (nx+1, ny+1, nz+1, 3) nodal displacement, mm
 
 
 # ---------------------------------------------------------------- voxelization
@@ -409,6 +410,7 @@ def solve(
         volume_mm3=model.volume_mm3,
         converged=bool(converged),
         energy=energy,
+        displacement=u.reshape(solid.shape[0] + 1, solid.shape[1] + 1, solid.shape[2] + 1, 3),
     )
 
 
