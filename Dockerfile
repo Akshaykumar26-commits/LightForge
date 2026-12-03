@@ -16,7 +16,8 @@ FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     LIGHTFORGE_DATA_DIR=/tmp/lightforge \
-    LIGHTFORGE_STATIC_DIR=/app/static \n    LIGHTFORGE_TRUSTED_PROXIES=1
+    LIGHTFORGE_STATIC_DIR=/app/static \
+    LIGHTFORGE_TRUSTED_PROXIES=1
 # Hugging Face Spaces and many hosts run containers as uid 1000
 RUN useradd --create-home --uid 1000 app
 WORKDIR /app
