@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from .geometry import analyse, load_mesh, repair_mesh
 from .materials import MATERIALS, get_material
 from .optimizer import OptimizeParams, optimize
+from .samples import SAMPLES, build_sample
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 UPLOAD_DIR = DATA_DIR / "uploads"
@@ -38,6 +39,18 @@ def health() -> dict:
 @app.get("/materials")
 def materials() -> dict:
     return {k: vars(v) for k, v in MATERIALS.items()}
+
+
+@app.get("/samples")
+def list_samples() -> list[dict]:
+    return [s.meta() for s in SAMPLES.values()]
+
+
+@app.get("/samples/{sample_id}")
+def get_sample(sample_id: str) -> Response:
+    if sample_id not in SAMPLES:
+        raise HTTPException(404, "unknown sample")
+    return Response(build_sample(sample_id).export(file_type="stl"), media_type="model/stl")
 
 
 def _upload_path(file_id: str) -> Path:

@@ -93,6 +93,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, .button:focus-v
 .primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); width: 100%; margin-top: 4px; }
 .secondary { background: transparent; }
 
+.sample-row { margin-top: 4px; flex-wrap: nowrap; }
+.sample-row label { margin-bottom: 0; }
+
 .segmented { display: flex; gap: 8px; margin-bottom: 10px; }
 .segmented button { flex: 1; }
 .segmented button.on.fixed { background: var(--fixed); color: #fff; border-color: var(--fixed); }

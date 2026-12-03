@@ -29,6 +29,19 @@ One measured comparison: 60x30x30 mm aluminium block, cantilever, 500 N end load
 
 Topology optimization keeps stiffness per gram about level and improves strength per gram by about 21%. The gyroid is lighter but clearly weaker per gram, so it is the secondary method. A shorter check at 16 voxels with thinner fixed slabs reached +2% stiffness per gram. Neither result shows a large stiffness-per-gram gain: for a stubby block under a single load, removing 40% of the mass costs roughly 40% of the stiffness.
 
+The six built-in samples, each with its suggested setup, aluminium, 500 N, topology optimization, 40% mass target, 28 voxels, 25 iterations (run once, outside the test suite):
+
+| Sample | Stiffness kept | Strength per gram | Stiffness per gram | Run time |
+|---|---|---|---|---|
+| Block (cantilever) | 60% | +20% | +1% | 194 s |
+| Triangle (oblique load) | 47% | -15% | -21% | 127 s |
+| Diamond (diagonal squeeze) | 72% | +36% | +20% | 121 s |
+| Round bar (cantilever) | 81% | +50% | +35% | 12 s |
+| L-bracket (sideways pull) | 100% | +64% | +66% | 193 s |
+| I-beam (cantilever) | 55% | +1% | -8% | 18 s |
+
+Parts with unused material (the bracket's base plate, the round bar) gain the most. The triangle loses per gram: its load path runs through most of the material, so removing 40% costs more than it saves. The I-beam is already an efficient shape, so there is little to gain.
+
 Speed: SIMP at 24 voxels took about 4 minutes for 40 iterations. Higher resolutions are much slower until the solver is optimized.
 
 
@@ -41,6 +54,7 @@ What to expect: topology optimization helps most when the load path is not unifo
 | `POST /upload` | Upload STL/OBJ/PLY/3MF/OFF (50 MB max, millimetres). Returns `file_id`. |
 | `GET /analyze/{file_id}?material=` | Watertightness, volume, mass, and flat faces (candidates for fixed/load). |
 | `GET /mesh/{file_id}` | The repaired mesh as STL, for the viewer. |
+| `GET /samples`, `GET /samples/{id}` | The built-in sample shapes with suggested test setups, and their STL. |
 | `POST /optimize` | Start a job (fixed face, loaded face, force vector, method, resolution, target). Returns `job_id`. |
 | `GET /jobs/{job_id}` | Status, progress message and, when done, the report. |
 | `GET /download/{job_id}` | The optimized STL. |
@@ -49,7 +63,7 @@ Jobs run one at a time in memory, so restarting the backend drops them. Interact
 
 ## Run the app
 
-Backend (port 8000) and frontend (port 5173) in two terminals, see below. Open http://127.0.0.1:5173, click "Try sample block", pick the fixed and loaded faces by clicking the dots, and press "Make it lighter".
+Backend (port 8000) and frontend (port 5173) in two terminals, see below. Open http://127.0.0.1:5173, upload a part or choose one of the six sample shapes (block, triangle, diamond, round bar, L-bracket, I-beam), check or change the fixed and loaded faces, and press "Make it lighter". Each sample pre-selects a sensible fixed face, load face and force direction. The same shapes are available as STL files in `samples/` (regenerate with `samples/make_samples.py`) and from the API at `GET /samples`.
 
 ## Layout
 
