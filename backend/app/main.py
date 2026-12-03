@@ -19,7 +19,7 @@ from . import __version__
 from .geometry import analyse, load_mesh, repair_mesh, segment_faces
 from .materials import MATERIALS, get_material
 from .limits import RateLimiter, client_ip, remove_older_than
-from .optimizer import OptimizeParams, estimate_size, optimize, optimize_setup
+from .optimizer import Cancelled, Monitor, OptimizeParams, estimate_size, optimize, optimize_setup
 from .setup import Load, Setup, Support
 from .samples import SAMPLES, build_sample
 
@@ -240,6 +240,10 @@ class Job:
     error: str | None = None
     output: Path | None = None
     created: float = field(default_factory=time.time)
+    history: list = field(default_factory=list)  # one entry per optimization iteration
+    preview: bytes | None = None  # the design so far, as binary STL
+    preview_version: int = 0
+    cancel_requested: bool = False
 
 
 JOBS: dict[str, Job] = {}
@@ -248,6 +252,9 @@ EXECUTOR = ThreadPoolExecutor(max_workers=1)
 
 
 def _run_job(job: Job, req: OptimizeRequest) -> None:
+    if job.cancel_requested:  # stopped while it was still waiting in the queue
+        job.status, job.message = "cancelled", "stopped"
+        return
     try:
         job.status = "running"
         mesh, _ = repair_mesh(load_mesh(_upload_path(req.file_id)))
@@ -264,16 +271,34 @@ def _run_job(job: Job, req: OptimizeRequest) -> None:
         def progress(msg: str, frac: float) -> None:
             job.message, job.fraction = msg, frac
 
+        last_preview = [0.0]
+
+        def wants_snapshot() -> bool:
+            # the first one right away so the viewer has something, then about once a second
+            return time.monotonic() - last_preview[0] >= 1.0
+
+        def keep_snapshot(preview) -> None:
+            job.preview = preview.export(file_type="stl")
+            job.preview_version += 1
+            last_preview[0] = time.monotonic()
+
+        monitor = Monitor(
+            on_iteration=job.history.append,
+            wants_snapshot=wants_snapshot,
+            on_snapshot=keep_snapshot,
+            is_cancelled=lambda: job.cancel_requested,
+        )
+
         if req.supports is not None:
             _, triangle_face = segment_faces(mesh, req.face_angle)
             setup = Setup(
                 [Support(list(sp.faces), sp.fixed) for sp in req.supports],
                 [Load(list(ld.faces), ld.kind, ld.vector, ld.pressure) for ld in req.loads],
             )
-            result = optimize_setup(mesh, get_material(req.material), setup, triangle_face, params, progress)
+            result = optimize_setup(mesh, get_material(req.material), setup, triangle_face, params, progress, monitor)
         else:
             result = optimize(
-                mesh, get_material(req.material), req.fixed_facet, req.load_facet, req.force, params, progress
+                mesh, get_material(req.material), req.fixed_facet, req.load_facet, req.force, params, progress, monitor
             )
         out_dir = DATA_DIR / "jobs"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -281,6 +306,8 @@ def _run_job(job: Job, req: OptimizeRequest) -> None:
         result.mesh.export(out)
         job.output, job.report = out, result.report()
         job.status, job.message, job.fraction = "done", "finished", 1.0
+    except Cancelled:
+        job.status, job.message = "cancelled", "stopped"
     except Exception as exc:  # surfaced to the client; the worker thread must not die silently
         job.status, job.error, job.message = "error", str(exc), "failed"
 
@@ -345,7 +372,29 @@ def job_status(job_id: str) -> dict:
         "fraction": j.fraction,
         "report": j.report,
         "error": j.error,
+        "history": j.history[-300:],
+        "preview_version": j.preview_version,
     }
+
+
+@app.get("/jobs/{job_id}/preview")
+def job_preview(job_id: str, v: int = 0) -> Response:
+    """The design so far as STL (`v` only busts the browser cache: use `preview_version` from the status)."""
+    j = _job(job_id)
+    if j.preview is None:
+        raise HTTPException(404, "no preview yet")
+    return Response(j.preview, media_type="model/stl", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/jobs/{job_id}/cancel")
+def cancel_job(job_id: str) -> dict:
+    """Ask a queued or running job to stop; it ends with status "cancelled" within an iteration."""
+    j = _job(job_id)
+    if j.status in ("queued", "running"):
+        j.cancel_requested = True
+        if j.status == "queued":
+            j.status, j.message = "cancelled", "stopped"
+    return {"status": j.status}
 
 
 @app.get("/download/{job_id}")

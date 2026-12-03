@@ -37,6 +37,10 @@ export const startOptimize = (body) =>
 
 export const getJob = (id) => fetch(`${API}/jobs/${id}`).then(json);
 
+export const previewUrl = (id, version) => `${API}/jobs/${id}/preview?v=${version}`;
+
+export const cancelJob = (id) => fetch(`${API}/jobs/${id}/cancel`, { method: "POST" }).then(json);
+
 export const meshUrl = (fileId) => `${API}/mesh/${fileId}`;
 export const downloadUrl = (jobId) => `${API}/download/${jobId}`;
 

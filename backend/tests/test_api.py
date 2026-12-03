@@ -43,7 +43,7 @@ def _wait(client, job_id, timeout=180):
     t0 = time.time()
     while time.time() - t0 < timeout:
         body = client.get(f"/jobs/{job_id}").json()
-        if body["status"] in ("done", "error"):
+        if body["status"] in ("done", "error", "cancelled"):
             return body
         time.sleep(0.5)
     raise AssertionError("job timed out")
@@ -347,3 +347,68 @@ def test_optimize_setup_validation(client, block_id):
     assert client.post("/optimize", json={**base, "supports": [{**sup, "fixed": [False] * 3}], "loads": [ld]}).status_code == 400
     missing = client.post("/optimize", json={**base, "supports": [{"faces": [99]}], "loads": [ld]})
     assert missing.status_code == 400 and "does not exist" in missing.json()["detail"]
+
+
+def _simp_body(client, file_id, **extra):
+    fixed, load = _end_faces(client, file_id)
+    return {
+        "file_id": file_id,
+        "fixed_facet": fixed,
+        "load_facet": load,
+        "force": [0, 0, -500],
+        "method": "simp",
+        "resolution": 12,
+        "simp_iterations": 10,
+        **extra,
+    }
+
+
+def test_job_reports_history_and_a_preview_of_the_design(client, block_id):
+    r = client.post("/optimize", json=_simp_body(client, block_id))
+    job = r.json()["job_id"]
+    body = _wait(client, job)
+    assert body["status"] == "done", body["error"]
+    history = body["history"]
+    assert len(history) >= 10 and set(history[0]) == {"attempt", "iteration", "compliance", "volume_fraction", "solid_fraction", "change"}
+    assert all(e["compliance"] > 0 and 0 < e["volume_fraction"] <= 1.0 for e in history)
+    assert body["preview_version"] >= 1
+    stl = client.get(f"/jobs/{job}/preview", params={"v": body["preview_version"]})
+    assert stl.status_code == 200 and stl.headers["cache-control"] == "no-store"
+    preview = trimesh.load(trimesh.util.wrap_as_stream(stl.content), file_type="stl")
+    assert len(preview.faces) > 50
+
+
+def test_preview_is_404_until_there_is_one(client, monkeypatch):
+    main.JOBS["fresh"] = main.Job(id="fresh")
+    assert client.get("/jobs/fresh/preview").status_code == 404
+    assert client.get("/jobs/nope/preview").status_code == 404
+    assert client.post("/jobs/nope/cancel").status_code == 404
+
+
+def test_a_queued_job_can_be_cancelled_before_it_starts(client, block_id, monkeypatch):
+    monkeypatch.setattr(main, "EXECUTOR", _NoRun())
+    job = client.post("/optimize", json=_simp_body(client, block_id)).json()["job_id"]
+    assert client.get(f"/jobs/{job}").json()["status"] == "queued"
+    assert client.post(f"/jobs/{job}/cancel").json() == {"status": "cancelled"}
+    assert client.get(f"/jobs/{job}").json()["status"] == "cancelled"
+    # a cancelled job that a worker picks up later must not start
+    main._run_job(main.JOBS[job], main.OptimizeRequest(**_simp_body(client, block_id)))
+    assert main.JOBS[job].status == "cancelled" and main.JOBS[job].history == []
+
+
+def test_a_running_job_stops_when_cancelled(client, block_id):
+    import time
+
+    job = client.post("/optimize", json=_simp_body(client, block_id, resolution=20, simp_iterations=80)).json()["job_id"]
+    t0 = time.time()
+    while time.time() - t0 < 60:  # wait until it is really iterating
+        state = client.get(f"/jobs/{job}").json()
+        if len(state["history"]) >= 2:
+            break
+        time.sleep(0.1)
+    assert len(state["history"]) >= 2 and state["status"] == "running"
+    assert client.post(f"/jobs/{job}/cancel").status_code == 200
+    final = _wait(client, job, timeout=60)
+    assert final["status"] == "cancelled" and final["report"] is None
+    assert len(final["history"]) < 80  # it did not run to the end
+    assert client.get(f"/download/{job}").status_code == 409

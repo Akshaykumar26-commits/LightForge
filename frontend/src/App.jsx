@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Viewer from "./Viewer.jsx";
 import {
   analyze,
+  cancelJob,
   downloadUrl,
   getEstimate,
   getFaces,
@@ -10,6 +11,7 @@ import {
   fetchSample,
   getSamples,
   meshUrl,
+  previewUrl,
   startOptimize,
   uploadFile,
 } from "./api.js";
@@ -119,6 +121,34 @@ const axisLabel = (n) => {
   const i = a.indexOf(Math.max(...a));
   return (n[i] < 0 ? "-" : "+") + "XYZ"[i];
 };
+
+/** Compliance (lower is stiffer) and the share of the part that reads as solid, over the iterations of the latest attempt. */
+function Convergence({ history }) {
+  const attempt = history.length ? history[history.length - 1].attempt : 0;
+  const run = history.filter((e) => e.attempt === attempt);
+  if (run.length < 2) return null;
+  const W = 300;
+  const H = 70;
+  const pad = 4;
+  const compliance = run.map((e) => e.compliance);
+  const lo = Math.min(...compliance);
+  const hi = Math.max(...compliance);
+  const x = (i) => pad + (i / (run.length - 1)) * (W - 2 * pad);
+  const yC = (v) => H - pad - (hi === lo ? 0.5 : (v - lo) / (hi - lo)) * (H - 2 * pad);
+  const yS = (v) => H - pad - v * (H - 2 * pad);
+  const line = (values, y) => values.map((v, i) => `${i ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(" ");
+  return (
+    <figure className="plot">
+      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Optimization progress">
+        <path d={line(run.map((e) => e.solid_fraction), yS)} className="plot-solid" />
+        <path d={line(compliance, yC)} className="plot-compliance" />
+      </svg>
+      <figcaption>
+        <span className="key compliance" /> compliance (lower is stiffer), <span className="key solid" /> share solid · iteration {run[run.length - 1].iteration}
+      </figcaption>
+    </figure>
+  );
+}
 
 export default function App() {
   const [materials, setMaterials] = useState({});
@@ -259,7 +289,7 @@ export default function App() {
 
   async function run() {
     setError("");
-    setView("overlay");
+    setView("live");
     try {
       const { job_id } = await startOptimize({
         file_id: file.id,
@@ -280,7 +310,7 @@ export default function App() {
   }
 
   useEffect(() => {
-    if (!job || job.status === "done" || job.status === "error") return;
+    if (!job || job.status === "done" || job.status === "error" || job.status === "cancelled") return;
     const t = setInterval(async () => {
       try {
         const s = await getJob(job.id);
@@ -294,6 +324,19 @@ export default function App() {
 
   const done = job?.status === "done" ? job : null;
   const report = done?.report;
+  const stopped = job?.status === "cancelled";
+  // the design as it is right now (also kept after a stop); once there is a result the live view is over
+  const liveUrl = job && job.preview_version > 0 && (running || stopped) ? previewUrl(job.id, job.preview_version) : null;
+  useEffect(() => {
+    if (done) setView("overlay");
+  }, [done?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  const stop = async () => {
+    try {
+      await cancelJob(job.id);
+    } catch (e) {
+      setError(e.message);
+    }
+  };
   const mat = materials[material];
   const hovered = hover != null ? faces[hover] : null;
   const faceName = (f) => `Face ${f.id}: ${f.kind === "planar" ? `flat, ${axisLabel(f.normal)} side` : "curved"}, ${fmt(f.area_mm2, 0)} mm²`;
@@ -499,11 +542,16 @@ export default function App() {
             )}
             <button className="primary" onClick={run} disabled={!ready || running}>{running ? "Working…" : "Make it lighter"}</button>
             {running && (
-              <div className="progress" role="progressbar" aria-valuenow={Math.round(job.fraction * 100)}>
-                <div style={{ width: `${Math.max(4, job.fraction * 100)}%` }} />
-                <span>{job.message}</span>
-              </div>
+              <>
+                <div className="progress" role="progressbar" aria-valuenow={Math.round(job.fraction * 100)}>
+                  <div style={{ width: `${Math.max(4, job.fraction * 100)}%` }} />
+                  <span>{job.message}</span>
+                </div>
+                <Convergence history={job.history ?? []} />
+                <button className="secondary" onClick={stop}>Stop</button>
+              </>
             )}
+            {stopped && <div className="banner warn">Stopped. The view shows the design as it was; no result was produced.</div>}
             {job?.status === "error" && <div className="banner error">Optimization failed: {job.error}</div>}
           </section>
         )}
@@ -543,8 +591,17 @@ export default function App() {
         {analysis && faceData ? (
           <>
             <div className="toolbar" role="radiogroup" aria-label="View">
-              {[["original", "Original"], ["overlay", "Overlay"], ["optimized", "Optimized"]].map(([k, label]) => (
-                <button key={k} className={view === k ? "on" : ""} onClick={() => setView(k)} disabled={k !== "original" && !done} role="radio" aria-checked={view === k}>{label}</button>
+              {[["original", "Original"], ["live", "Live"], ["overlay", "Overlay"], ["optimized", "Optimized"]].map(([k, label]) => (
+                <button
+                  key={k}
+                  className={view === k ? "on" : ""}
+                  onClick={() => setView(k)}
+                  disabled={k === "live" ? !liveUrl : k !== "original" && !done}
+                  role="radio"
+                  aria-checked={view === k}
+                >
+                  {label}
+                </button>
               ))}
             </div>
             {hovered && <div className="hover-info">{faceName(hovered)}{active ? " · click to add or remove" : ""}</div>}
@@ -559,6 +616,7 @@ export default function App() {
               picking={!!active && !running}
               originalUrl={meshUrl(file.id)}
               optimizedUrl={done ? downloadUrl(done.id) : null}
+              liveUrl={liveUrl}
               view={view}
             />
           </>

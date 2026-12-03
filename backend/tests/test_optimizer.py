@@ -3,7 +3,15 @@ import pytest
 import trimesh
 
 from app.materials import get_material
-from app.optimizer import OptimizeParams, effective_filter_radius, estimate_size, gyroid, optimize
+from app.optimizer import (
+    Cancelled,
+    Monitor,
+    OptimizeParams,
+    effective_filter_radius,
+    estimate_size,
+    gyroid,
+    optimize,
+)
 
 
 def _facet_with_normal(mesh: trimesh.Trimesh, normal) -> int:
@@ -155,3 +163,25 @@ def test_max_elements_refuses_oversized_models_before_solving(block):
     params = OptimizeParams(method="gyroid", resolution=24, max_elements=500)
     with pytest.raises(ValueError, match="voxel elements"):
         optimize(block, get_material("al6061"), fixed, load, (0, 0, -500.0), params)
+
+
+def test_monitor_sees_every_iteration_and_can_stop_the_run(block):
+    fixed = _facet_with_normal(block, [-1, 0, 0])
+    load = _facet_with_normal(block, [1, 0, 0])
+    params = OptimizeParams(method="simp", resolution=12, simp_iterations=20, target_mass_reduction=0.4)
+    seen: list[dict] = []
+    previews: list = []
+    monitor = Monitor(
+        on_iteration=seen.append,
+        wants_snapshot=lambda: True,
+        on_snapshot=previews.append,
+        is_cancelled=lambda: len(seen) >= 3,
+    )
+    with pytest.raises(Cancelled):
+        optimize(block, get_material("al6061"), fixed, load, (0, 0, -500.0), params, monitor=monitor)
+    assert [e["iteration"] for e in seen] == [1, 2, 3] and all(e["attempt"] == 1 for e in seen)
+    assert all(e["compliance"] > 0 and 0 < e["volume_fraction"] <= 1.0 for e in seen)
+    assert len(previews) == 3 and all(len(m.faces) > 20 for m in previews)  # the design so far, as a surface
+    # the volume constraint holds at every iteration; what changes is how much of it reads as solid
+    assert all(abs(e["volume_fraction"] - 0.6) < 0.01 for e in seen)
+    assert all(0 < e["solid_fraction"] <= 1.0 for e in seen)
