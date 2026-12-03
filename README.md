@@ -15,6 +15,19 @@ Upload a 3D part (STL/OBJ), let the app analyse it, and get back a lighter versi
 
 The LLM is optional. It only turns text into a validated JSON setup, describes a rendered view of the part, and explains the results. It never produces geometry numbers. Any OpenAI-compatible provider works (OpenRouter, NVIDIA NIM, Google AI Studio); see `.env.example`.
 
+## Results so far
+
+One logged check: 60x30x30 mm aluminium block, cantilever, 500 N end load, 32 voxels on the longest side (`backend/tests/test_optimizer.py`).
+
+| | Baseline | Lightweighted |
+|---|---|---|
+| Mass | 145.8 g | 87.5 g (-40%) |
+| Stiffness | 56,077 N/mm | 20,663 N/mm |
+| p99 von Mises | 5.4 MPa | 11.6 MPa |
+| Safety factor vs yield (p99) | 51 | 24 |
+
+The part is lighter and still far below yield, but it is **not** stronger per gram: stiffness fell faster than mass (stiffness per gram is about 39% lower). At this coarse resolution the 2-voxel skin is about half the part, so the lattice has little material to redistribute. Next steps are finer resolution and a true topology-optimization mode (SIMP), which concentrates material at the outer fibres in bending.
+
 ## Layout
 
 ```

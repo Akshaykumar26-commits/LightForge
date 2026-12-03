@@ -1,0 +1,51 @@
+import numpy as np
+import pytest
+import trimesh
+
+from app.materials import get_material
+from app.optimizer import OptimizeParams, gyroid, optimize
+
+
+def _facet_with_normal(mesh: trimesh.Trimesh, normal) -> int:
+    for i, n in enumerate(mesh.facets_normal):
+        if np.allclose(n, normal, atol=1e-6):
+            return i
+    raise AssertionError("facet not found")
+
+
+@pytest.fixture(scope="module")
+def block():
+    m = trimesh.creation.box(extents=(60, 30, 30))
+    m.apply_translation(-m.bounds[0])
+    return m
+
+
+def test_gyroid_is_periodic():
+    g = gyroid((20, 20, 20), 1.0, np.zeros(3), cell_mm=10.0)
+    assert g.shape == (20, 20, 20)
+    assert np.allclose(g[:10], g[10:], atol=1e-9)  # period of 10 voxels along x
+
+
+def test_optimize_cantilever_block_reduces_mass_and_is_checked(block):
+    fixed = _facet_with_normal(block, [-1, 0, 0])
+    load = _facet_with_normal(block, [1, 0, 0])
+    params = OptimizeParams(resolution=32, target_mass_reduction=0.4)
+    res = optimize(block, get_material("al6061"), fixed, load, (0, 0, -500.0), params)
+    rep = res.report()
+    assert rep["mass_reduction_pct"] == pytest.approx(40.0, abs=10.0)
+    assert rep["optimized"]["mass_g"] < rep["baseline"]["mass_g"]
+    assert rep["passed"] is True
+    assert rep["optimized"]["safety_factor"] >= params.min_safety_factor
+    assert res.mesh is not None and res.mesh.is_watertight and res.mesh.volume > 0
+    # lightening a stressed part must not make it stiffer in absolute terms
+    assert rep["optimized"]["stiffness_n_per_mm"] <= rep["baseline"]["stiffness_n_per_mm"] * 1.02
+
+
+def test_rejects_same_face_and_non_watertight(block):
+    fixed = _facet_with_normal(block, [-1, 0, 0])
+    with pytest.raises(ValueError):
+        optimize(block, get_material("pla"), fixed, fixed, (0, 0, -1))
+    open_mesh = block.copy()
+    open_mesh.update_faces(np.arange(len(open_mesh.faces)) != 0)
+    with pytest.raises(ValueError):
+        optimize(open_mesh, get_material("pla"), 0, 1, (0, 0, -1))
