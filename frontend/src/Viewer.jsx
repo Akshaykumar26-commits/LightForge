@@ -1,13 +1,19 @@
-import { Suspense, useMemo } from "react";
-import { useEffect } from "react";
+import { Suspense, useEffect, useMemo } from "react";
 import { Canvas, useLoader, useThree } from "@react-three/fiber";
 import { OrbitControls } from "@react-three/drei";
-import { Vector3 } from "three";
+import { BufferAttribute, Vector3 } from "three";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 
-const COLORS = { fixed: "#3b82f6", load: "#f97316", free: "#94a3b8" };
+// per-triangle colours (0..1 RGB) for faces by what they are used for
+const FACE_COLORS = {
+  support: [0.23, 0.51, 0.96],
+  load: [0.98, 0.45, 0.09],
+  free: [0.8, 0.84, 0.88],
+  hover: [0.99, 0.88, 0.28],
+};
 
-function Part({ url, color, opacity = 1, wireframe = false }) {
+/** A static, non-pickable mesh (the optimized part, or a ghost of the original). */
+function Part({ url, color, opacity = 1 }) {
   const geometry = useLoader(STLLoader, url);
   const geo = useMemo(() => {
     const g = geometry.clone();
@@ -20,7 +26,6 @@ function Part({ url, color, opacity = 1, wireframe = false }) {
         color={color}
         transparent={opacity < 1}
         opacity={opacity}
-        wireframe={wireframe}
         roughness={0.55}
         metalness={0.1}
         depthWrite={opacity >= 1}
@@ -29,32 +34,64 @@ function Part({ url, color, opacity = 1, wireframe = false }) {
   );
 }
 
-function FaceMarker({ face, role, size, onPick }) {
-  const r = size * 0.035;
-  const color = COLORS[role ?? "free"];
-  const [nx, ny, nz] = face.normal;
-  const tip = [face.center[0] + nx * size * 0.12, face.center[1] + ny * size * 0.12, face.center[2] + nz * size * 0.12];
+/**
+ * The original part, coloured per face: supports blue, loads orange, the face under the pointer yellow.
+ * The STL is not indexed, so three.js's `faceIndex` is the triangle number, which `triangle_face` (from
+ * /faces, same order as /mesh) maps to a face id.
+ */
+function PickablePart({ url, faceData, faceRoles, hover, onHover, onPick, pickable, opacity = 1 }) {
+  const geometry = useLoader(STLLoader, url);
+  const triangleFace = faceData.triangle_face;
+  const geo = useMemo(() => {
+    const g = geometry.clone();
+    g.computeVertexNormals();
+    g.setAttribute("color", new BufferAttribute(new Float32Array(g.attributes.position.count * 3).fill(0.8), 3));
+    return g;
+  }, [geometry]);
+
+  useEffect(() => {
+    const attr = geo.attributes.color;
+    const triangles = geo.attributes.position.count / 3;
+    for (let t = 0; t < triangles; t++) {
+      const face = triangleFace[t];
+      const c = face === hover ? FACE_COLORS.hover : FACE_COLORS[faceRoles[face] ?? "free"];
+      for (let v = 0; v < 3; v++) attr.setXYZ(3 * t + v, c[0], c[1], c[2]);
+    }
+    attr.needsUpdate = true;
+  }, [geo, triangleFace, faceRoles, hover]);
+
+  useEffect(() => {
+    document.body.style.cursor = pickable && hover != null ? "pointer" : "";
+    return () => {
+      document.body.style.cursor = "";
+    };
+  }, [pickable, hover]);
+
   return (
-    <group>
-      <mesh
-        position={face.center}
-        onClick={(e) => {
-          e.stopPropagation();
-          onPick(face.index);
-        }}
-        onPointerOver={() => (document.body.style.cursor = "pointer")}
-        onPointerOut={() => (document.body.style.cursor = "")}
-      >
-        <sphereGeometry args={[role ? r * 1.4 : r, 20, 20]} />
-        <meshBasicMaterial color={color} depthTest={false} transparent opacity={role ? 1 : 0.8} />
-      </mesh>
-      <line>
-        <bufferGeometry>
-          <bufferAttribute attach="attributes-position" count={2} array={new Float32Array([...face.center, ...tip])} itemSize={3} />
-        </bufferGeometry>
-        <lineBasicMaterial color={color} depthTest={false} />
-      </line>
-    </group>
+    <mesh
+      geometry={geo}
+      onPointerMove={pickable ? (e) => (e.stopPropagation(), onHover(triangleFace[e.faceIndex] ?? null)) : undefined}
+      onPointerOut={pickable ? () => onHover(null) : undefined}
+      onClick={
+        pickable
+          ? (e) => {
+              if (e.delta > 5) return; // that was an orbit drag, not a click
+              e.stopPropagation();
+              onPick(triangleFace[e.faceIndex]);
+            }
+          : undefined
+      }
+    >
+      <meshStandardMaterial
+        color="#ffffff"
+        vertexColors
+        transparent={opacity < 1}
+        opacity={opacity}
+        roughness={0.55}
+        metalness={0.1}
+        depthWrite={opacity >= 1}
+      />
+    </mesh>
   );
 }
 
@@ -80,7 +117,18 @@ function CameraRig({ center, radius }) {
  * view: "original" | "optimized" | "overlay"
  * Z is up (CAD convention), so the camera's up vector is set accordingly.
  */
-export default function Viewer({ analysis, originalUrl, optimizedUrl, view, roles, onPick }) {
+export default function Viewer({
+  analysis,
+  faceData,
+  faceRoles,
+  hover,
+  onHover,
+  onPick,
+  picking,
+  originalUrl,
+  optimizedUrl,
+  view,
+}) {
   const { center, size, radius } = useMemo(() => {
     const lo = analysis.bbox_min;
     const hi = analysis.bbox_max;
@@ -95,7 +143,7 @@ export default function Viewer({ analysis, originalUrl, optimizedUrl, view, role
 
   const showOriginal = view !== "optimized" || !optimizedUrl;
   const showOptimized = optimizedUrl && view !== "original";
-  const showMarkers = view !== "optimized" || !optimizedUrl;
+  const ghost = showOptimized && view === "overlay";
 
   return (
     <Canvas camera={{ up: [0, 0, 1], fov: 40, near: size / 100, far: size * 50 }} dpr={[1, 2]}>
@@ -105,24 +153,19 @@ export default function Viewer({ analysis, originalUrl, optimizedUrl, view, role
       <directionalLight position={[-size, size, -size]} intensity={0.5} />
       <Suspense fallback={null}>
         {showOriginal && (
-          <Part
+          <PickablePart
             url={originalUrl}
-            color={showOptimized && view === "overlay" ? "#94a3b8" : "#cbd5e1"}
-            opacity={showOptimized && view === "overlay" ? 0.18 : 1}
+            faceData={faceData}
+            faceRoles={faceRoles}
+            hover={hover}
+            onHover={onHover}
+            onPick={onPick}
+            pickable={picking && !ghost}
+            opacity={ghost ? 0.18 : 1}
           />
         )}
         {showOptimized && <Part url={optimizedUrl} color="#22c55e" />}
       </Suspense>
-      {showMarkers &&
-        analysis.flat_faces.map((f) => (
-          <FaceMarker
-            key={f.index}
-            face={f}
-            size={size}
-            role={roles.fixed === f.index ? "fixed" : roles.load === f.index ? "load" : null}
-            onPick={onPick}
-          />
-        ))}
       <gridHelper args={[size * 3, 12, "#64748b", "#334155"]} position={[center[0], center[1], analysis.bbox_min[2] - size * 0.01]} rotation={[Math.PI / 2, 0, 0]} />
       <OrbitControls makeDefault target={center} enableDamping />
     </Canvas>

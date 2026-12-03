@@ -143,3 +143,14 @@ th:first-child, td:first-child { text-align: left; color: var(--muted); }
   .stage { order: 1; }
 }
 @media (prefers-reduced-motion: reduce) { .progress div { transition: none; } }
+
+/* supports and loads */
+.item { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px 4px; margin: 0 0 10px; }
+.item.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.item-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+.chips { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+button.link { background: none; border: 0; padding: 0; color: var(--accent); font-weight: 500; font-size: 12px; text-decoration: underline; cursor: pointer; }
+.faces li.role-support span { color: var(--fixed); }
+.faces li.role-load span { color: var(--load); }
+.faces button[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.hover-info { position: absolute; left: 14px; bottom: 14px; z-index: 2; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; font-size: 12px; pointer-events: none; }

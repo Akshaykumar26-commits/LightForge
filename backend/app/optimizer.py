@@ -9,8 +9,8 @@ import trimesh
 from scipy import ndimage
 from skimage import measure
 
-from .geometry import face_region_mask
 from .materials import Material
+from .setup import BoundaryConditions, Load, Setup, Support, build_boundary_conditions
 from .voxel_fea import (
     FEAResult,
     SolveCache,
@@ -211,25 +211,23 @@ def build_lightweight(
 def simp_design(
     model: VoxelModel,
     material: Material,
-    fixed: np.ndarray,
-    load: np.ndarray,
-    force: tuple[float, float, float],
-    keep_fixed: np.ndarray,
-    keep_load: np.ndarray,
+    bc: BoundaryConditions,
+    keep_supports: np.ndarray,
+    keep_loads: list[np.ndarray],
     target_reduction: float,
     params: OptimizeParams,
     progress: Callable[[str, float], None] | None = None,
 ) -> np.ndarray:
     """Minimum-compliance topology optimization (SIMP + density filter + OC update).
 
-    Returns a binary occupancy grid. BC slabs stay solid. The volume matches the target unless
-    the fixed and loaded ends would be disconnected, in which case material is added back until
-    they connect (so the result never has more mass than needed to carry the load path).
+    Returns a binary occupancy grid. The slabs at supports and loads stay solid. The volume matches the
+    target unless a load would be cut off from every support, in which case material is added back until
+    each load is connected (so the result never has more mass than needed to carry the load paths).
     """
     domain = model.solid
     n_domain = int(domain.sum())
     vf = 1.0 - target_reduction
-    passive = (keep_fixed | keep_load) & domain
+    passive = (keep_supports | np.any(keep_loads, axis=0)) & domain
     emin, p = 1e-4, params.penal
     sigma = effective_filter_radius(params, model.h)[0] / 2.0
     cache = SolveCache()  # same mesh every iteration: number dofs and build the matrix pattern once
@@ -253,7 +251,10 @@ def simp_design(
         if progress:
             progress(f"topology optimization {it + 1}/{params.simp_iterations}", 0.3 + 0.55 * it / params.simp_iterations)
         scale = np.where(domain, emin + (1 - emin) * xphys**p, 0.0)
-        res = solve(model, material, fixed, load, force, rel_tol=SIMP_SOLVE_TOL, modulus_scale=scale, cache=cache)
+        res = solve(
+            model, material, None, None, None, rel_tol=SIMP_SOLVE_TOL, modulus_scale=scale, cache=cache,
+            fixed_mask=bc.fixed, nodal_forces=bc.forces,
+        )
         dc = filt_adj(-p * (1 - emin) * xphys ** (p - 1) * res.energy)
         dc[passive] = 0.0
         neg = np.maximum(-dc, 1e-30)
@@ -285,13 +286,15 @@ def simp_design(
         chosen = ranked[:k]
         out[chosen[:, 0], chosen[:, 1], chosen[:, 2]] = True
         labels, _ = ndimage.label(out)
-        fixed_labels = set(np.unique(labels[keep_fixed & out])) - {0}
-        load_labels = set(np.unique(labels[keep_load & out])) - {0}
-        common = fixed_labels & load_labels
-        if not common:
-            return out, False
-        # drop floating fragments: keep only the component that carries the load path
-        return np.isin(labels, list(common)), True
+        support_labels = set(np.unique(labels[keep_supports & out])) - {0}
+        carrying: set = set()
+        for slab in keep_loads:
+            reached = (set(np.unique(labels[slab & out])) - {0}) & support_labels
+            if not reached:
+                return out, False  # this load is not connected to any support yet
+            carrying |= reached
+        # drop floating fragments: keep only the components that carry a load to a support
+        return np.isin(labels, list(carrying)), True
 
     k = k0
     while True:
@@ -313,6 +316,21 @@ def solid_to_mesh(solid: np.ndarray, h: float, origin: np.ndarray) -> trimesh.Tr
     return mesh
 
 
+def keep_from_nodes(node_mask: np.ndarray, solid: np.ndarray, voxels: float) -> np.ndarray:
+    """Solid elements touching the marked nodes, grown to a slab about `voxels` elements thick."""
+    nx, ny, nz = solid.shape
+    touch = np.zeros(solid.shape, dtype=bool)
+    for di in (0, 1):
+        for dj in (0, 1):
+            for dk in (0, 1):
+                touch |= node_mask[di : di + nx, dj : dj + ny, dk : dk + nz]
+    touch &= solid
+    steps = max(int(round(voxels)) - 1, 0)
+    if steps:
+        touch = ndimage.binary_dilation(touch, iterations=steps, mask=solid)
+    return touch
+
+
 def optimize(
     mesh: trimesh.Trimesh,
     material: Material,
@@ -322,17 +340,37 @@ def optimize(
     params: OptimizeParams | None = None,
     progress: Callable[[str, float], None] | None = None,
 ) -> OptimizeResult:
-    params = params or OptimizeParams()
-    say = progress or (lambda msg, frac: None)
-    warnings: list[str] = []
-    if not mesh.is_watertight:
-        raise ValueError("mesh is not watertight; repair it first")
+    """One fixed flat face, one loaded flat face and one force: the simple case of `optimize_setup`."""
     n_facets = len(mesh.facets)
     if not (0 <= fixed_facet < n_facets and 0 <= load_facet < n_facets):
         raise ValueError("fixed/load facet index out of range")
     if fixed_facet == load_facet:
         raise ValueError("fixed and loaded faces must be different")
+    face_of_triangle = np.full(len(mesh.faces), 2, dtype=int)
+    face_of_triangle[mesh.facets[fixed_facet]] = 0
+    face_of_triangle[mesh.facets[load_facet]] = 1
+    setup = Setup([Support([0])], [Load([1], "force", tuple(float(c) for c in force))])
+    return optimize_setup(mesh, material, setup, face_of_triangle, params, progress)
 
+
+def optimize_setup(
+    mesh: trimesh.Trimesh,
+    material: Material,
+    setup: Setup,
+    face_of_triangle: np.ndarray,
+    params: OptimizeParams | None = None,
+    progress: Callable[[str, float], None] | None = None,
+) -> OptimizeResult:
+    """Lighten a part held and loaded on any number of faces.
+
+    `face_of_triangle` gives, for each triangle of `mesh`, the id of the face it belongs to (from
+    `geometry.segment_faces`); the supports and loads in `setup` refer to those ids.
+    """
+    params = params or OptimizeParams()
+    say = progress or (lambda msg, frac: None)
+    warnings: list[str] = []
+    if not mesh.is_watertight:
+        raise ValueError("mesh is not watertight; repair it first")
     h = pitch_for_resolution(mesh, params.resolution)
     say("voxelizing", 0.05)
     model = voxelize(mesh, h)
@@ -342,33 +380,16 @@ def optimize(
             f"At this resolution the part needs {n_elements:,} voxel elements, more than the {params.max_elements:,} "
             "this server solves. Lower the resolution."
         )
-    pts = node_coordinates(model).reshape(-1, 3)
-    shape_n = tuple(s + 1 for s in model.shape)
+    say("placing supports and loads", 0.08)
+    bc = build_boundary_conditions(mesh, face_of_triangle, model, setup)
 
-    def plane_mask(facet: int) -> np.ndarray:
-        n = np.abs(mesh.facets_normal[facet])
-        tol = 0.5 * h * n.sum() + 1e-6
-        return face_region_mask(mesh, facet, pts, tol).reshape(shape_n)
-
-    fixed_plane = plane_mask(fixed_facet)
-    load_plane = plane_mask(load_facet)
-
-    def bcs(solid: np.ndarray):
-        b = boundary_nodes(solid)
-        return fixed_plane & b, load_plane & b
-
-    # elements near the BC faces stay solid
-    centres = (
-        np.stack(np.meshgrid(*[np.arange(s) for s in model.shape], indexing="ij"), axis=-1) + 0.5
-    ) * h + model.origin
-    flat = centres.reshape(-1, 3)
-    # BC slabs must stay thin relative to the gap between the two faces, or nothing is left to design
-    gap = float(np.linalg.norm(np.array(_facet_center(mesh, fixed_facet)) - np.array(_facet_center(mesh, load_facet))))
+    # slabs of material at the supports and loads stay solid; keep them thin relative to the distance
+    # between supports and loads, or nothing is left to design
+    gap = float(np.linalg.norm(bc.support_center - bc.load_center))
     keep_voxels = min(params.bc_keep_voxels, max(1.0, 0.12 * gap / h))
-    keep_tol = keep_voxels * h
-    keep_fixed = face_region_mask(mesh, fixed_facet, flat, keep_tol).reshape(model.shape)
-    keep_load = face_region_mask(mesh, load_facet, flat, keep_tol).reshape(model.shape)
-    keep = keep_fixed | keep_load
+    keep_supports = keep_from_nodes(bc.support_nodes, model.solid, keep_voxels)
+    keep_loads = [keep_from_nodes(nodes, model.solid, keep_voxels) for nodes in bc.load_nodes]
+    keep = keep_supports | np.any(keep_loads, axis=0)
     filter_radius_vox, filter_note = effective_filter_radius(params, h)
     if params.method == "simp" and filter_note:
         warnings.append(filter_note)
@@ -380,8 +401,7 @@ def optimize(
         )
 
     say("baseline FEA", 0.15)
-    fx, ld = bcs(model.solid)
-    base = solve(model, material, fx, ld, force)
+    base = solve(model, material, None, None, None, fixed_mask=bc.fixed, nodal_forces=bc.forces)
     if not base.converged:
         warnings.append("baseline solver did not fully converge")
     base_mass = _mass_g(model.volume_mm3, material)
@@ -396,13 +416,12 @@ def optimize(
         if params.method == "gyroid":
             solid2 = build_lightweight(model, base.von_mises, keep, target, params, cell_mm)
         elif params.method == "simp":
-            solid2 = simp_design(model, material, fx, ld, force, keep_fixed & model.solid, keep_load & model.solid, target, params, progress)
+            solid2 = simp_design(model, material, bc, keep_supports, keep_loads, target, params, progress)
         else:
             raise ValueError(f"unknown method '{params.method}', use 'simp' or 'gyroid'")
         m2 = VoxelModel(solid=solid2, origin=model.origin, h=h)
-        fx2, ld2 = bcs(solid2)
         try:
-            fea2 = solve(m2, material, fx2, ld2, force)
+            fea2 = solve(m2, material, None, None, None, fixed_mask=bc.fixed, nodal_forces=bc.forces)
         except ValueError as exc:
             warnings.append(f"attempt at {target:.0%} reduction failed: {exc}")
             continue

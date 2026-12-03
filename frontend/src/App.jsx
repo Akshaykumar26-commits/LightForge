@@ -3,8 +3,9 @@ import Viewer from "./Viewer.jsx";
 import {
   analyze,
   downloadUrl,
-  getJob,
   getEstimate,
+  getFaces,
+  getJob,
   getMaterials,
   fetchSample,
   getSamples,
@@ -14,7 +15,7 @@ import {
 } from "./api.js";
 
 const DIRECTIONS = {
-  into: "Into the loaded face",
+  into: "Into the face",
   "-X": "-X",
   "+X": "+X",
   "-Y": "-Y",
@@ -22,31 +23,114 @@ const DIRECTIONS = {
   "-Z": "-Z (down)",
   "+Z": "+Z (up)",
 };
+const TORQUE_DIRECTIONS = { ...DIRECTIONS, into: "About the face normal" };
+
+// what a support holds: which of x, y, z may not move
+const SUPPORT_TYPES = {
+  fixed: ["Fixed (all directions)", [true, true, true]],
+  x: ["Roller: blocks X only", [true, false, false]],
+  y: ["Roller: blocks Y only", [false, true, false]],
+  z: ["Roller: blocks Z only", [false, false, true]],
+};
+const LOAD_KINDS = { force: "Force", pressure: "Pressure", moment: "Torque" };
 
 const fmt = (v, digits = 1) =>
   v == null || Number.isNaN(v) ? "n/a" : Math.abs(v) >= 1000 ? Math.round(v).toLocaleString() : Number(v).toFixed(digits);
 const pct = (v) => (v == null ? "n/a" : `${v > 0 ? "+" : ""}${v.toFixed(1)}%`);
 
-function forceVector(direction, magnitude, loadFace) {
+let nextKey = 1;
+const newSupport = (faces = []) => ({ key: nextKey++, faces, type: "fixed" });
+const newLoad = (faces = [], direction = "into") => ({
+  key: nextKey++,
+  faces,
+  kind: "force",
+  magnitude: 500, // N for a force, N*mm for a torque
+  pressure: 1, // MPa
+  direction,
+});
+
+/** Unit vector for a direction choice; "into" uses the face's own normal (inward for forces). */
+function directionVector(direction, face, outward = false) {
   if (direction === "into") {
-    const n = loadFace?.normal ?? [0, 0, 1];
-    return n.map((c) => -c * magnitude);
+    const n = face?.normal ?? [0, 0, 1];
+    return outward ? n : n.map((c) => -c);
   }
-  const axis = { X: 0, Y: 1, Z: 2 }[direction[1]];
   const v = [0, 0, 0];
-  v[axis] = direction[0] === "-" ? -magnitude : magnitude;
+  v["XYZ".indexOf(direction[1])] = direction[0] === "-" ? -1 : 1;
   return v;
 }
+
+function loadPayload(load, faces) {
+  const first = faces[load.faces[0]];
+  if (load.kind === "pressure") return { faces: load.faces, kind: "pressure", pressure: Number(load.pressure) };
+  if (load.kind === "moment") {
+    const axis = directionVector(load.direction, first, true);
+    return { faces: load.faces, kind: "moment", vector: axis.map((c) => c * load.magnitude) };
+  }
+  return { faces: load.faces, kind: "force", vector: directionVector(load.direction, first).map((c) => c * load.magnitude) };
+}
+
+const loadAmount = (l) => (l.kind === "pressure" ? Number(l.pressure) : Number(l.magnitude));
+
+/**
+ * Flat face whose normal best matches `normal`, ignoring `exclude`; null if nothing is close. Faces that tie
+ * (several faces looking the same way) are told apart by distance: the one farthest from `awayFrom` wins,
+ * which puts a load on the far end of a part rather than on a face next to the support. Without `awayFrom`
+ * the largest face wins.
+ */
+function closestFace(faces, normal, exclude, awayFrom) {
+  const len = Math.hypot(...normal) || 1;
+  const scored = faces
+    .filter((f) => f.kind === "planar" && f.id !== exclude)
+    .map((f) => [f, f.normal.reduce((s, c, i) => s + (c * normal[i]) / len, 0)]);
+  const best = Math.max(0.9, ...scored.map(([, score]) => score));
+  const ties = scored.filter(([, score]) => score >= best - 0.02 && score > 0.9).map(([f]) => f);
+  if (!ties.length) return null;
+  if (!awayFrom) return ties[0]; // faces arrive largest first
+  const far = (f) => Math.hypot(...f.center.map((c, i) => c - awayFrom.center[i]));
+  return ties.reduce((a, b) => (far(b) > far(a) ? b : a));
+}
+
+/** A starting point: a built-in sample knows how it is meant to be tested; otherwise two opposite flat faces. */
+function placeDefaults(faces, hint) {
+  const planar = faces.filter((f) => f.kind === "planar");
+  let support = null;
+  let load = null;
+  let direction = "into";
+  if (hint) {
+    support = closestFace(faces, hint.fixed_normal);
+    load = support && closestFace(faces, hint.load_normal, support.id, support);
+    direction = hint.direction;
+  } else {
+    for (const p of planar) {
+      const q = planar.find((o) => o.id !== p.id && o.normal.reduce((s, c, i) => s + c * p.normal[i], 0) < -0.95);
+      if (q) [support, load] = [p, q];
+      if (support) break;
+    }
+  }
+  return {
+    supports: support ? [newSupport([support.id])] : [],
+    loads: load ? [newLoad([load.id], direction)] : [],
+  };
+}
+
+const axisLabel = (n) => {
+  const a = n.map(Math.abs);
+  const i = a.indexOf(Math.max(...a));
+  return (n[i] < 0 ? "-" : "+") + "XYZ"[i];
+};
 
 export default function App() {
   const [materials, setMaterials] = useState({});
   const [material, setMaterial] = useState("al6061");
   const [file, setFile] = useState(null); // {id, name}
   const [analysis, setAnalysis] = useState(null);
-  const [roles, setRoles] = useState({ fixed: null, load: null });
-  const [assign, setAssign] = useState("fixed");
-  const [magnitude, setMagnitude] = useState(500);
-  const [direction, setDirection] = useState("into");
+  const [faceData, setFaceData] = useState(null); // {faces, triangle_face}
+  const [angle, setAngle] = useState(30);
+  const [supports, setSupports] = useState([]);
+  const [loads, setLoads] = useState([]);
+  const [active, setActive] = useState(null); // {kind: "support" | "load", key}: clicking a face adds it here
+  const [hover, setHover] = useState(null);
   const [method, setMethod] = useState("simp");
   const [resolution, setResolution] = useState(24);
   const [reduction, setReduction] = useState(40);
@@ -59,26 +143,15 @@ export default function App() {
   const [samples, setSamples] = useState([]);
   const [sampleId, setSampleId] = useState("");
   const fileInput = useRef(null);
+  const hintRef = useRef(null); // the sample being tested, if any
 
   useEffect(() => {
-    getMaterials().then(setMaterials).catch(() => setError("Cannot reach the LightForge backend. Is it running on port 8000?"));
+    getMaterials().then(setMaterials).catch(() => setError("Cannot reach the LightForge server. If you started it yourself, check that it is running."));
     getSamples().then(setSamples).catch(() => {});
   }, []);
 
   const sample = samples.find((s) => s.id === sampleId);
-
-  /** Face whose normal best matches `normal`, ignoring `exclude`; null if nothing is close. */
-  const closestFace = (faces, normal, exclude) => {
-    const len = Math.hypot(...normal) || 1;
-    let best = null;
-    let bestScore = 0.9;
-    for (const f of faces) {
-      if (f.index === exclude) continue;
-      const score = f.normal.reduce((s, c, i) => s + (c * normal[i]) / len, 0);
-      if (score > bestScore) [best, bestScore] = [f, score];
-    }
-    return best;
-  };
+  const faces = faceData?.faces ?? [];
 
   const loadFile = useCallback(
     async (f, hint = null) => {
@@ -86,40 +159,25 @@ export default function App() {
       setBusy(true);
       setJob(null);
       setView("original");
-      setRoles({ fixed: null, load: null });
+      setActive(null);
+      hintRef.current = hint;
       try {
         const up = await uploadFile(f);
         const a = await analyze(up.file_id, material);
+        const fd = await getFaces(up.file_id, angle);
         setFile({ id: up.file_id, name: up.filename });
         setAnalysis(a);
-        // sensible default: the two largest faces with opposite normals
-        const faces = a.flat_faces;
-        let pair = null;
-        for (const p of faces) {
-          const q = faces.find((o) => o.index !== p.index && o.normal.reduce((s, c, i) => s + c * p.normal[i], 0) < -0.95);
-          if (q) {
-            pair = [p, q];
-            break;
-          }
-        }
-        if (hint) {
-          // a built-in sample knows how it is meant to be tested
-          const fixedFace = closestFace(faces, hint.fixed_normal);
-          const loadFace = fixedFace && closestFace(faces, hint.load_normal, fixedFace.index);
-          if (fixedFace && loadFace) setRoles({ fixed: fixedFace.index, load: loadFace.index });
-          setDirection(hint.direction);
-        } else {
-          if (pair) setRoles({ fixed: pair[0].index, load: pair[1].index });
-          setDirection("into");
-        }
-        setAssign("load");
+        setFaceData(fd);
+        const d = placeDefaults(fd.faces, hint);
+        setSupports(d.supports);
+        setLoads(d.loads);
       } catch (e) {
         setError(e.message);
       } finally {
         setBusy(false);
       }
     },
-    [material],
+    [material, angle],
   );
 
   // re-analyse when the material changes so the mass estimate follows it
@@ -128,18 +186,55 @@ export default function App() {
     analyze(file.id, material).then(setAnalysis).catch((e) => setError(e.message));
   }, [material]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const assignTo = (role, index) => {
-    setRoles((r) => {
-      const other = role === "fixed" ? "load" : "fixed";
-      return { ...r, [role]: index, [other]: r[other] === index ? null : r[other] };
-    });
+  // a different face angle changes what the face ids mean, so the setup starts again from the defaults
+  useEffect(() => {
+    if (!file) return;
+    const t = setTimeout(() => {
+      getFaces(file.id, angle)
+        .then((fd) => {
+          setFaceData(fd);
+          const d = placeDefaults(fd.faces, hintRef.current);
+          setSupports(d.supports);
+          setLoads(d.loads);
+          setActive(null);
+        })
+        .catch((e) => setError(e.message));
+    }, 250);
+    return () => clearTimeout(t);
+  }, [angle]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ---- supports and loads
+  const withoutFace = (items, id) => items.map((it) => ({ ...it, faces: it.faces.filter((f) => f !== id) }));
+  const pick = (faceId) => {
+    if (!active || faceId == null) return;
+    const toggle = (it) => (it.faces.includes(faceId) ? it.faces.filter((f) => f !== faceId) : [...it.faces, faceId]);
+    // a face does one job: picking it for one item takes it away from the others
+    setSupports((prev) => (active.kind === "support" ? prev.map((s) => (s.key === active.key ? { ...s, faces: toggle(s) } : { ...s, faces: s.faces.filter((f) => f !== faceId) })) : withoutFace(prev, faceId)));
+    setLoads((prev) => (active.kind === "load" ? prev.map((l) => (l.key === active.key ? { ...l, faces: toggle(l) } : { ...l, faces: l.faces.filter((f) => f !== faceId) })) : withoutFace(prev, faceId)));
   };
-  const pick = (index) => assignTo(assign, index);
-  const axisLabel = (n) => {
-    const a = n.map(Math.abs);
-    const i = a.indexOf(Math.max(...a));
-    return (n[i] < 0 ? "-" : "+") + "XYZ"[i];
+  const addSupport = () => {
+    const s = newSupport();
+    setSupports((p) => [...p, s]);
+    setActive({ kind: "support", key: s.key });
   };
+  const addLoad = () => {
+    const l = newLoad([], hintRef.current?.direction ?? "into");
+    setLoads((p) => [...p, l]);
+    setActive({ kind: "load", key: l.key });
+  };
+  const updateSupport = (key, patch) => setSupports((p) => p.map((s) => (s.key === key ? { ...s, ...patch } : s)));
+  const updateLoad = (key, patch) => setLoads((p) => p.map((l) => (l.key === key ? { ...l, ...patch } : l)));
+  const remove = (kind, key) => {
+    (kind === "support" ? setSupports : setLoads)((p) => p.filter((x) => x.key !== key));
+    if (active?.key === key) setActive(null);
+  };
+
+  const faceRoles = useMemo(() => {
+    const roles = {};
+    supports.forEach((s) => s.faces.forEach((f) => (roles[f] = "support")));
+    loads.forEach((l) => l.faces.forEach((f) => (roles[f] = "load")));
+    return roles;
+  }, [supports, loads]);
 
   // how many voxel elements this resolution needs, and whether the server will take it
   const [estimate, setEstimate] = useState(null);
@@ -156,9 +251,10 @@ export default function App() {
     };
   }, [file, analysis, resolution]);
 
-  const loadFace = analysis?.flat_faces.find((f) => f.index === roles.load);
+  const usedSupports = supports.filter((s) => s.faces.length);
+  const usedLoads = loads.filter((l) => l.faces.length && loadAmount(l) !== 0 && !Number.isNaN(loadAmount(l)));
   const tooBig = estimate?.fits === false;
-  const ready = analysis?.watertight && roles.fixed != null && roles.load != null && magnitude > 0 && !tooBig;
+  const ready = analysis?.watertight && usedSupports.length > 0 && usedLoads.length > 0 && !tooBig;
   const running = job && (job.status === "queued" || job.status === "running");
 
   async function run() {
@@ -168,9 +264,9 @@ export default function App() {
       const { job_id } = await startOptimize({
         file_id: file.id,
         material,
-        fixed_facet: roles.fixed,
-        load_facet: roles.load,
-        force: forceVector(direction, magnitude, loadFace),
+        supports: usedSupports.map((s) => ({ faces: s.faces, fixed: SUPPORT_TYPES[s.type][1] })),
+        loads: usedLoads.map((l) => loadPayload(l, faces)),
+        face_angle: angle,
         method,
         resolution,
         target_mass_reduction: reduction / 100,
@@ -199,11 +295,17 @@ export default function App() {
   const done = job?.status === "done" ? job : null;
   const report = done?.report;
   const mat = materials[material];
+  const hovered = hover != null ? faces[hover] : null;
+  const faceName = (f) => `Face ${f.id}: ${f.kind === "planar" ? `flat, ${axisLabel(f.normal)} side` : "curved"}, ${fmt(f.area_mm2, 0)} mm²`;
 
-  const faceLabel = (i) => {
-    const f = analysis?.flat_faces.find((x) => x.index === i);
-    return f ? `face ${i} (${fmt(f.area_mm2, 0)} mm², normal ${f.normal.map((c) => c.toFixed(1)).join(", ")})` : "not set";
-  };
+  const faceChips = (item, kind) => (
+    <p className="muted chips">
+      {item.faces.length ? `Faces ${item.faces.join(", ")}` : active?.key === item.key ? "Click faces on the part, or use the list below" : "No faces yet"}
+      {item.faces.length > 0 && active?.key !== item.key && (
+        <button className="link" onClick={() => setActive({ kind, key: item.key })}>add or remove</button>
+      )}
+    </p>
+  );
 
   return (
     <div className="app">
@@ -267,39 +369,87 @@ export default function App() {
           )}
         </section>
 
-        {analysis && (
+        {analysis && faceData && (
           <section>
-            <h2>2. Fixed and loaded faces</h2>
-            <p className="muted">Pick what you are setting, then click a dot on the part. Dots mark large flat faces.</p>
-            <div className="segmented" role="radiogroup" aria-label="Assign face role">
-              <button className={assign === "fixed" ? "on fixed" : ""} onClick={() => setAssign("fixed")} role="radio" aria-checked={assign === "fixed"}>Fixed (held)</button>
-              <button className={assign === "load" ? "on load" : ""} onClick={() => setAssign("load")} role="radio" aria-checked={assign === "load"}>Loaded</button>
+            <h2>2. Supports and loads</h2>
+            <p className="muted">A support holds the part. A load pushes or twists it. Add one, then click faces on the part (flat faces, holes and curves all work), or choose them from the list.</p>
+            <div className="row">
+              <button onClick={addSupport} disabled={running}><span className="dot fixed" /> + Support</button>
+              <button onClick={addLoad} disabled={running}><span className="dot load" /> + Load</button>
             </div>
-            <dl className="stats">
-              <dt><span className="dot fixed" /> Fixed</dt><dd>{faceLabel(roles.fixed)}</dd>
-              <dt><span className="dot load" /> Loaded</dt><dd>{faceLabel(roles.load)}</dd>
-            </dl>
-            <ul className="faces" aria-label="Flat faces">
-              {analysis.flat_faces.map((f) => (
-                <li key={f.index}>
-                  <span>Face {f.index}: {axisLabel(f.normal)} side, {fmt(f.area_mm2, 0)} mm²</span>
-                  <button className={roles.fixed === f.index ? "on fixed" : ""} onClick={() => assignTo("fixed", f.index)} aria-pressed={roles.fixed === f.index}>Fixed</button>
-                  <button className={roles.load === f.index ? "on load" : ""} onClick={() => assignTo("load", f.index)} aria-pressed={roles.load === f.index}>Load</button>
+
+            {supports.map((s, i) => (
+              <div key={s.key} className={`item${active?.key === s.key ? " active" : ""}`}>
+                <div className="item-head">
+                  <b><span className="dot fixed" /> Support {i + 1}</b>
+                  <button className="link" onClick={() => remove("support", s.key)} aria-label={`Remove support ${i + 1}`}>remove</button>
+                </div>
+                {faceChips(s, "support")}
+                <label>
+                  Holds
+                  <select value={s.type} onChange={(e) => updateSupport(s.key, { type: e.target.value })} disabled={running}>
+                    {Object.entries(SUPPORT_TYPES).map(([k, [label]]) => <option key={k} value={k}>{label}</option>)}
+                  </select>
+                </label>
+                {s.type !== "fixed" && <p className="muted">A roller still lets the part turn or slide sideways: keep another support that holds the rest.</p>}
+              </div>
+            ))}
+
+            {loads.map((l, i) => (
+              <div key={l.key} className={`item${active?.key === l.key ? " active" : ""}`}>
+                <div className="item-head">
+                  <b><span className="dot load" /> Load {i + 1}</b>
+                  <button className="link" onClick={() => remove("load", l.key)} aria-label={`Remove load ${i + 1}`}>remove</button>
+                </div>
+                {faceChips(l, "load")}
+                <div className="row">
+                  <label>
+                    Type
+                    <select value={l.kind} onChange={(e) => updateLoad(l.key, { kind: e.target.value, magnitude: e.target.value === "moment" ? 5000 : 500 })} disabled={running}>
+                      {Object.entries(LOAD_KINDS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                    </select>
+                  </label>
+                  {l.kind === "pressure" ? (
+                    <label>
+                      Pressure (MPa)
+                      <input type="number" step="0.1" value={l.pressure} onChange={(e) => updateLoad(l.key, { pressure: e.target.value })} disabled={running} />
+                    </label>
+                  ) : (
+                    <label>
+                      {l.kind === "moment" ? "Torque (N·mm)" : "Force (N)"}
+                      <input type="number" min="1" step={l.kind === "moment" ? 500 : 10} value={l.magnitude} onChange={(e) => updateLoad(l.key, { magnitude: Number(e.target.value) })} disabled={running} />
+                    </label>
+                  )}
+                </div>
+                {l.kind !== "pressure" && (
+                  <label>
+                    {l.kind === "moment" ? "Axis" : "Direction"}
+                    <select value={l.direction} onChange={(e) => updateLoad(l.key, { direction: e.target.value })} disabled={running}>
+                      {Object.entries(l.kind === "moment" ? TORQUE_DIRECTIONS : DIRECTIONS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                    </select>
+                  </label>
+                )}
+                {l.kind === "pressure" && <p className="muted">Positive pressure pushes into the surface.</p>}
+              </div>
+            ))}
+
+            <label>
+              Face detection angle: <b>{angle}°</b>
+              <input type="range" min="10" max="60" step="5" value={angle} onChange={(e) => setAngle(Number(e.target.value))} disabled={running} />
+            </label>
+            <p className="muted">Neighbouring triangles join into one face when their normals differ by less than this. Lower it if faces joined by a fillet should be separate; raise it if a curve comes out in pieces. Changing it restarts the setup.</p>
+
+            <ul className="faces" aria-label="Faces of the part">
+              {faces.slice(0, 40).map((f) => (
+                <li key={f.id} className={faceRoles[f.id] ? `role-${faceRoles[f.id]}` : ""} onMouseEnter={() => setHover(f.id)} onMouseLeave={() => setHover(null)}>
+                  <span>{faceName(f)}</span>
+                  <button onClick={() => pick(f.id)} disabled={!active || running} aria-pressed={!!faceRoles[f.id]}>
+                    {faceRoles[f.id] ? (faceRoles[f.id] === "support" ? "Support" : "Load") : "Use"}
+                  </button>
                 </li>
               ))}
             </ul>
-            <div className="row">
-              <label>
-                Force (N)
-                <input type="number" min="1" step="10" value={magnitude} onChange={(e) => setMagnitude(Number(e.target.value))} />
-              </label>
-              <label>
-                Direction
-                <select value={direction} onChange={(e) => setDirection(e.target.value)}>
-                  {Object.entries(DIRECTIONS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-                </select>
-              </label>
-            </div>
+            {faces.length > 40 && <p className="muted">Showing the 40 largest of {faces.length} faces; the rest can still be clicked on the part.</p>}
           </section>
         )}
 
@@ -344,6 +494,9 @@ export default function App() {
                 {tooBig && ` Too many for this server (limit ${estimate.max_elements.toLocaleString()}): use a resolution of ${estimate.max_resolution} or lower.`}
               </p>
             )}
+            {!ready && analysis.watertight && !tooBig && (
+              <p className="muted">{usedSupports.length === 0 ? "Add a support with at least one face." : "Add a load with at least one face and a non-zero value."}</p>
+            )}
             <button className="primary" onClick={run} disabled={!ready || running}>{running ? "Working…" : "Make it lighter"}</button>
             {running && (
               <div className="progress" role="progressbar" aria-valuenow={Math.round(job.fraction * 100)}>
@@ -381,33 +534,38 @@ export default function App() {
             </dl>
             {report.warnings.map((w) => <div className="banner warn" key={w}>{w}</div>)}
             <a className="button primary" href={downloadUrl(done.id)} download>Download optimized STL</a>
-            <p className="muted">Design aid, not engineering certification: linear-elastic, one static load, stair-stepped voxel geometry. Verify critical parts with a full FEA before use.</p>
+            <p className="muted">Design aid, not engineering certification: linear-elastic, one static load case, stair-stepped voxel geometry. Verify critical parts with a full FEA before use.</p>
           </section>
         )}
       </aside>
 
       <main className="stage">
-        {analysis ? (
+        {analysis && faceData ? (
           <>
             <div className="toolbar" role="radiogroup" aria-label="View">
               {[["original", "Original"], ["overlay", "Overlay"], ["optimized", "Optimized"]].map(([k, label]) => (
                 <button key={k} className={view === k ? "on" : ""} onClick={() => setView(k)} disabled={k !== "original" && !done} role="radio" aria-checked={view === k}>{label}</button>
               ))}
             </div>
+            {hovered && <div className="hover-info">{faceName(hovered)}{active ? " · click to add or remove" : ""}</div>}
             <Viewer
               key={file.id}
               analysis={analysis}
+              faceData={faceData}
+              faceRoles={faceRoles}
+              hover={hover}
+              onHover={setHover}
+              onPick={pick}
+              picking={!!active && !running}
               originalUrl={meshUrl(file.id)}
               optimizedUrl={done ? downloadUrl(done.id) : null}
               view={view}
-              roles={roles}
-              onPick={pick}
             />
           </>
         ) : (
           <div className="empty">
             <h2>No part yet</h2>
-            <p>Upload an STL or OBJ (millimetres), or try the sample block, to see it here.</p>
+            <p>Upload an STL or OBJ (millimetres), or try a sample shape, to see it here.</p>
           </div>
         )}
       </main>

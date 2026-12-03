@@ -287,3 +287,63 @@ def test_download_of_a_deleted_result_says_it_expired(client, tmp_path):
     main.JOBS["gone"] = main.Job(id="gone", status="done", output=tmp_path / "missing.stl")
     r = client.get("/download/gone")
     assert r.status_code == 410 and "expired" in r.json()["detail"]
+
+
+def _face_ids(client, file_id, angle=30):
+    body = client.get(f"/faces/{file_id}", params={"angle": angle}).json()
+    by_normal = {tuple(round(c) for c in f["normal"]): f["id"] for f in body["faces"] if f["kind"] == "planar"}
+    return body, by_normal
+
+
+def test_faces_endpoint_matches_the_mesh_triangle_order(client, block_id):
+    body, by_normal = _face_ids(client, block_id)
+    assert len(body["faces"]) == 6 and body["angle"] == 30
+    mesh = trimesh.load(trimesh.util.wrap_as_stream(client.get(f"/mesh/{block_id}").content), file_type="stl")
+    tri_face = body["triangle_face"]
+    assert len(tri_face) == len(mesh.faces)
+    # every triangle of /mesh must lie on the face the table says: its normal equals that face's normal
+    for tri, face_id in enumerate(tri_face):
+        face = body["faces"][face_id]
+        assert mesh.face_normals[tri] @ face["normal"] > 0.99
+    assert client.get(f"/faces/{block_id}", params={"angle": 0}).status_code == 422
+    assert client.get("/faces/deadbeef").status_code == 404
+
+
+def test_optimize_with_supports_and_loads_on_faces(client, block_id):
+    _, by = _face_ids(client, block_id)
+    body = {
+        "file_id": block_id,
+        "supports": [{"faces": [by[(-1, 0, 0)]]}, {"faces": [by[(0, 0, -1)]], "fixed": [False, False, True]}],
+        "loads": [
+            {"faces": [by[(1, 0, 0)]], "kind": "force", "vector": [0, 0, -200]},
+            {"faces": [by[(0, 0, 1)]], "kind": "pressure", "pressure": 0.3},
+        ],
+        "method": "simp",
+        "resolution": 16,
+        "simp_iterations": 10,
+    }
+    r = client.post("/optimize", json=body)
+    assert r.status_code == 202, r.text
+    done = _wait(client, r.json()["job_id"])
+    assert done["status"] == "done", done["error"]
+    assert done["report"]["mass_reduction_pct"] > 15 and done["report"]["optimized"]["safety_factor"] > 0
+
+
+def test_optimize_setup_validation(client, block_id):
+    _, by = _face_ids(client, block_id)
+    left, right = by[(-1, 0, 0)], by[(1, 0, 0)]
+    sup = {"faces": [left]}
+    ld = {"faces": [right], "kind": "force", "vector": [0, 0, -1]}
+    base = {"file_id": block_id}
+    both = {**base, "supports": [sup], "loads": [ld], "fixed_facet": 0, "load_facet": 1, "force": [0, 0, -1]}
+    assert client.post("/optimize", json=both).status_code == 422  # two ways to give the setup
+    assert client.post("/optimize", json=base).status_code == 422  # none at all
+    assert client.post("/optimize", json={**base, "supports": [sup]}).status_code == 422  # no loads
+    assert client.post("/optimize", json={**base, "fixed_facet": 0, "load_facet": 1}).status_code == 422  # no force
+    assert client.post("/optimize", json={**base, "supports": [sup], "loads": [{**ld, "kind": "weight"}]}).status_code == 422
+    assert client.post("/optimize", json={**base, "supports": [{"faces": []}], "loads": [ld]}).status_code == 422
+    # understood but wrong: a zero load, a support that holds nothing, a face that does not exist
+    assert client.post("/optimize", json={**base, "supports": [sup], "loads": [{**ld, "vector": [0, 0, 0]}]}).status_code == 400
+    assert client.post("/optimize", json={**base, "supports": [{**sup, "fixed": [False] * 3}], "loads": [ld]}).status_code == 400
+    missing = client.post("/optimize", json={**base, "supports": [{"faces": [99]}], "loads": [ld]})
+    assert missing.status_code == 400 and "does not exist" in missing.json()["detail"]
