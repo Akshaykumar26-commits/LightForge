@@ -27,8 +27,8 @@ class MeshReport:
     bbox_min: list[float]
     bbox_max: list[float]
     size: list[float]
-    volume_mm3: float
-    mass_g: float
+    volume_mm3: float | None  # None when the mesh is not watertight
+    mass_g: float | None
     flat_faces: list[FlatFace]
 
     def to_dict(self) -> dict:
@@ -81,8 +81,8 @@ def find_flat_faces(mesh: trimesh.Trimesh, min_area_frac: float = 0.01, limit: i
 
 def analyse(mesh: trimesh.Trimesh, material: Material, repaired: bool = False) -> MeshReport:
     mm3_to_m3 = 1e-9
-    volume = float(abs(mesh.volume)) if mesh.is_watertight else float("nan")
-    mass_g = volume * mm3_to_m3 * material.density * 1000.0 if mesh.is_watertight else float("nan")
+    volume = float(abs(mesh.volume)) if mesh.is_watertight else None
+    mass_g = volume * mm3_to_m3 * material.density * 1000.0 if volume is not None else None
     lo, hi = mesh.bounds
     return MeshReport(
         watertight=bool(mesh.is_watertight),

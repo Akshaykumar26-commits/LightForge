@@ -2,14 +2,19 @@
 from __future__ import annotations
 
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel, Field
 
 from .geometry import analyse, load_mesh, repair_mesh
 from .materials import MATERIALS, get_material
+from .optimizer import OptimizeParams, optimize
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 UPLOAD_DIR = DATA_DIR / "uploads"
@@ -77,5 +82,109 @@ def analyze(file_id: str, material: str = "pla") -> dict:
 
 
 @app.get("/mesh/{file_id}")
-def mesh_file(file_id: str) -> FileResponse:
-    return FileResponse(_upload_path(file_id))
+def mesh_file(file_id: str) -> Response:
+    """The repaired mesh as binary STL, so the viewer and the optimizer see the same geometry."""
+    mesh, _ = repair_mesh(load_mesh(_upload_path(file_id)))
+    return Response(mesh.export(file_type="stl"), media_type="model/stl")
+
+
+# ------------------------------------------------------------------ optimize jobs
+class OptimizeRequest(BaseModel):
+    file_id: str
+    material: str = "al6061"
+    fixed_facet: int = Field(ge=0)
+    load_facet: int = Field(ge=0)
+    force: tuple[float, float, float]
+    method: Literal["simp", "gyroid"] = "simp"
+    resolution: int = Field(default=24, ge=12, le=48)
+    target_mass_reduction: float = Field(default=0.4, ge=0.1, le=0.7)
+    simp_iterations: int = Field(default=30, ge=10, le=80)
+    min_safety_factor: float = Field(default=1.5, ge=1.0, le=10.0)
+
+
+@dataclass
+class Job:
+    id: str
+    status: str = "queued"  # queued | running | done | error
+    message: str = "waiting"
+    fraction: float = 0.0
+    report: dict | None = None
+    error: str | None = None
+    output: Path | None = None
+
+
+JOBS: dict[str, Job] = {}
+# the solver is CPU heavy and already multi-threaded in numpy/scipy, so run one job at a time
+EXECUTOR = ThreadPoolExecutor(max_workers=1)
+
+
+def _run_job(job: Job, req: OptimizeRequest) -> None:
+    try:
+        job.status = "running"
+        mesh, _ = repair_mesh(load_mesh(_upload_path(req.file_id)))
+        params = OptimizeParams(
+            method=req.method,
+            resolution=req.resolution,
+            target_mass_reduction=req.target_mass_reduction,
+            simp_iterations=req.simp_iterations,
+            min_safety_factor=req.min_safety_factor,
+        )
+
+        def progress(msg: str, frac: float) -> None:
+            job.message, job.fraction = msg, frac
+
+        result = optimize(
+            mesh, get_material(req.material), req.fixed_facet, req.load_facet, req.force, params, progress
+        )
+        out_dir = DATA_DIR / "jobs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = out_dir / f"{job.id}.stl"
+        result.mesh.export(out)
+        job.output, job.report = out, result.report()
+        job.status, job.message, job.fraction = "done", "finished", 1.0
+    except Exception as exc:  # surfaced to the client; the worker thread must not die silently
+        job.status, job.error, job.message = "error", str(exc), "failed"
+
+
+@app.post("/optimize", status_code=202)
+def start_optimize(req: OptimizeRequest) -> dict:
+    _upload_path(req.file_id)  # 404 early on unknown ids
+    try:
+        get_material(req.material)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if all(abs(c) < 1e-9 for c in req.force):
+        raise HTTPException(400, "force must be non-zero")
+    if req.fixed_facet == req.load_facet:
+        raise HTTPException(400, "fixed and loaded faces must be different")
+    job = Job(id=uuid.uuid4().hex)
+    JOBS[job.id] = job
+    EXECUTOR.submit(_run_job, job, req)
+    return {"job_id": job.id}
+
+
+def _job(job_id: str) -> Job:
+    job = JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(404, "unknown job id")
+    return job
+
+
+@app.get("/jobs/{job_id}")
+def job_status(job_id: str) -> dict:
+    j = _job(job_id)
+    return {
+        "status": j.status,
+        "message": j.message,
+        "fraction": j.fraction,
+        "report": j.report,
+        "error": j.error,
+    }
+
+
+@app.get("/download/{job_id}")
+def download(job_id: str) -> FileResponse:
+    j = _job(job_id)
+    if j.status != "done" or j.output is None:
+        raise HTTPException(409, "job is not finished")
+    return FileResponse(j.output, media_type="model/stl", filename="lightforge_optimized.stl")

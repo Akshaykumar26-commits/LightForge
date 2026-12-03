@@ -17,6 +17,9 @@ frontend/dist/
 # runtime data (uploads and job outputs)
 backend/data/
 
+# local tooling
+.claude/
+
 # os / editor
 .DS_Store
 Thumbs.db
