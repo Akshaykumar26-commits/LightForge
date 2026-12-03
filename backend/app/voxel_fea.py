@@ -22,8 +22,10 @@ _OFFSETS = np.array(
 )
 _SIGNS = 2.0 * _OFFSETS - 1.0
 
-DIRECT_SOLVE_MAX_ELEMENTS = 2500  # sparse LU below this (fill-in makes it slow above)
+DIRECT_SOLVE_MAX_ELEMENTS = 600  # sparse LU below this; above it AMG-CG is faster (1k elements: 2x, 16k: 20x)
 AMG_MAX_ELEMENTS = 60000  # AMG-preconditioned CG below this (assembled matrix); matrix-free CG above
+AMG_REUSE_SOLVES = 4  # rebuild the AMG hierarchy at least this often when solves share a SolveCache
+AMG_STALE_FACTOR = 2.0  # ...or as soon as CG needs this many times the iterations a fresh hierarchy did
 
 
 def _pyamg():
@@ -161,28 +163,61 @@ def node_coordinates(model: VoxelModel) -> np.ndarray:
     return pts  # (nx+1, ny+1, nz+1, 3)
 
 
-# --------------------------------------------------------------------- solve
-def solve(
-    model: VoxelModel,
-    material: Material,
-    fixed_nodes: np.ndarray,
-    load_nodes: np.ndarray,
-    force: tuple[float, float, float],
-    rel_tol: float = 1e-8,
-    max_iter: int = 20000,
-    modulus_scale: np.ndarray | None = None,
-) -> FEAResult:
-    """Solve K u = f. `fixed_nodes`/`load_nodes` are bool arrays of shape (nx+1, ny+1, nz+1).
+# ------------------------------------------------------------ reusable solve work
+@dataclass
+class _Structure:
+    """Numbering and sparsity of one model with fixed supports and loads (independent of the moduli)."""
 
-    The total `force` (N) is spread equally over `load_nodes`. `modulus_scale` (nx, ny, nz)
-    optionally multiplies each element's stiffness (used by topology optimization).
+    el: np.ndarray  # (n_el, 3) element indices
+    edof: np.ndarray  # (n_el, 24) global dof numbers
+    ndof: int
+    free: np.ndarray  # free dof numbers
+    load_nodes: np.ndarray  # node numbers carrying the load
+    # CSR pattern of the free-free stiffness matrix (only when the matrix is assembled)
+    gather: np.ndarray | None = None  # indices into the flat per-element stiffness values
+    starts: np.ndarray | None = None  # first entry of each distinct (row, col) in the gathered values
+    indices: np.ndarray | None = None
+    indptr: np.ndarray | None = None
+
+
+class SolveCache:
+    """Work shared by repeated solves of one model with the same supports and loads.
+
+    Topology optimization solves the same mesh dozens of times with only the element moduli
+    changing. The dof numbering, the sparsity pattern of K and the AMG hierarchy are built once and
+    reused (the hierarchy is rebuilt every few solves, or when CG starts to need more iterations),
+    and CG starts from the previous displacement. Results match a cold solve to the CG tolerance.
     """
-    solid = model.solid
-    nx, ny, nz = solid.shape
-    E = material.youngs_modulus / 1e6  # Pa -> MPa
-    nu = material.poissons_ratio
-    Ke = hex8_stiffness(E, nu, model.h)
 
+    def __init__(self) -> None:
+        self._key: tuple | None = None
+        self.struct: _Structure | None = None
+        self.ml = None  # pyamg hierarchy
+        self.ml_age = 0
+        self.fresh_iters = 0
+        self.u_prev: np.ndarray | None = None
+
+    def structure(
+        self, model: VoxelModel, fixed_nodes: np.ndarray, load_nodes: np.ndarray, assembled: bool
+    ) -> _Structure:
+        key = (
+            model.solid.shape,
+            hash(model.solid.tobytes()),
+            hash(fixed_nodes.tobytes()),
+            hash(load_nodes.tobytes()),
+            assembled,
+        )
+        if key != self._key or self.struct is None:
+            self.struct = _build_structure(model, fixed_nodes, load_nodes, assembled)
+            self._key = key
+            self.ml, self.ml_age, self.fresh_iters, self.u_prev = None, 0, 0, None
+        return self.struct
+
+
+def _build_structure(
+    model: VoxelModel, fixed_nodes: np.ndarray, load_nodes: np.ndarray, assembled: bool
+) -> _Structure:
+    solid = model.solid
     ids = _node_ids(solid.shape)
     el = np.argwhere(solid)
     if len(el) == 0:
@@ -193,7 +228,6 @@ def solve(
         el[:, 2, None] + _OFFSETS[None, :, 2],
     ]  # (n_el, 8)
     edof = (3 * corner_ids[:, :, None] + np.arange(3)[None, None, :]).reshape(len(el), 24)
-    scale = np.ones(len(el)) if modulus_scale is None else modulus_scale[el[:, 0], el[:, 1], el[:, 2]]
 
     n_nodes = ids.size
     ndof = 3 * n_nodes
@@ -208,23 +242,97 @@ def solve(
     if not load_mask.any():
         raise ValueError("no loaded nodes on the model: pick a different face")
 
-    f = np.zeros(ndof)
-    n_load = load_mask.sum()
-    for axis in range(3):
-        f[3 * np.nonzero(load_mask)[0] + axis] = force[axis] / n_load
-
     free = np.nonzero(active & ~fixed)[0]
+    st = _Structure(el=el, edof=edof, ndof=ndof, free=free, load_nodes=np.nonzero(load_mask)[0])
+    if not assembled:
+        return st
+
+    # Pattern of K[free, free]: sort the (row, col) pairs of all element matrices once; a solve then
+    # only has to gather the element values in that order and add up the duplicates.
+    n_free = len(free)
+    pos = np.full(ndof, -1, dtype=np.int64)
+    pos[free] = np.arange(n_free)
+    rows = pos[np.repeat(edof, 24, axis=1).ravel()]
+    cols = pos[np.tile(edof, (1, 24)).ravel()]
+    keep = np.flatnonzero((rows >= 0) & (cols >= 0))
+    key = rows[keep] * n_free + cols[keep]
+    del rows, cols
+    order = np.argsort(key, kind="stable")
+    key = key[order]
+    st.gather = keep[order]
+    first = np.empty(len(key), dtype=bool)
+    first[0] = True
+    first[1:] = key[1:] != key[:-1]
+    st.starts = np.flatnonzero(first)
+    unique_key = key[st.starts]
+    st.indices = (unique_key % n_free).astype(np.int32)
+    st.indptr = np.concatenate([[0], np.cumsum(np.bincount(unique_key // n_free, minlength=n_free))]).astype(np.int32)
+    return st
+
+
+def _assemble(st: _Structure, Ke: np.ndarray, scale: np.ndarray) -> sp.csr_matrix:
+    vals = (scale[:, None] * Ke.ravel()[None, :]).ravel()
+    data = np.add.reduceat(vals[st.gather], st.starts)
+    n_free = len(st.free)
+    return sp.csr_matrix((data, st.indices, st.indptr), shape=(n_free, n_free))
+
+
+def _rigid_body_modes(model: VoxelModel, ndof: int, free: np.ndarray) -> np.ndarray:
+    """Near-nullspace (3 translations, 3 rotations) of the free dofs, for smoothed-aggregation AMG."""
+    xyz = node_coordinates(model).reshape(-1, 3)
+    xyz = xyz - xyz.mean(axis=0)
+    x, y, z = xyz.T
+    rbm = np.zeros((ndof, 6))
+    rbm[0::3, 0] = rbm[1::3, 1] = rbm[2::3, 2] = 1.0
+    rbm[0::3, 3], rbm[1::3, 3] = -y, x
+    rbm[1::3, 4], rbm[2::3, 4] = -z, y
+    rbm[0::3, 5], rbm[2::3, 5] = z, -x
+    return rbm[free]
+
+
+# --------------------------------------------------------------------- solve
+def solve(
+    model: VoxelModel,
+    material: Material,
+    fixed_nodes: np.ndarray,
+    load_nodes: np.ndarray,
+    force: tuple[float, float, float],
+    rel_tol: float = 1e-8,
+    max_iter: int = 20000,
+    modulus_scale: np.ndarray | None = None,
+    cache: SolveCache | None = None,
+) -> FEAResult:
+    """Solve K u = f. `fixed_nodes`/`load_nodes` are bool arrays of shape (nx+1, ny+1, nz+1).
+
+    The total `force` (N) is spread equally over `load_nodes`. `modulus_scale` (nx, ny, nz)
+    optionally multiplies each element's stiffness (used by topology optimization). Pass the same
+    `cache` to repeated solves of one model to reuse the numbering, matrix pattern and AMG hierarchy.
+    """
+    solid = model.solid
+    E = material.youngs_modulus / 1e6  # Pa -> MPa
+    nu = material.poissons_ratio
+    Ke = hex8_stiffness(E, nu, model.h)
+
+    n_el = int(solid.sum())
+    if n_el == 0:
+        raise ValueError("model has no solid elements")
+    use_amg = DIRECT_SOLVE_MAX_ELEMENTS < n_el <= AMG_MAX_ELEMENTS and _pyamg() is not None
+    assembled = n_el <= DIRECT_SOLVE_MAX_ELEMENTS or use_amg
+
+    cache = cache if cache is not None else SolveCache()
+    st = cache.structure(model, fixed_nodes, load_nodes, assembled)
+    el, edof, ndof, free = st.el, st.edof, st.ndof, st.free
+    scale = np.ones(n_el) if modulus_scale is None else modulus_scale[el[:, 0], el[:, 1], el[:, 2]]
+
+    f = np.zeros(ndof)
+    for axis in range(3):
+        f[3 * st.load_nodes + axis] = force[axis] / len(st.load_nodes)
+
     u = np.zeros(ndof)
     converged = True
 
-    n_el = len(el)
-    use_amg = DIRECT_SOLVE_MAX_ELEMENTS < n_el <= AMG_MAX_ELEMENTS and _pyamg() is not None
-    if n_el <= DIRECT_SOLVE_MAX_ELEMENTS or use_amg:
-        rows = np.repeat(edof, 24, axis=1).ravel()
-        cols = np.tile(edof, (1, 24)).ravel()
-        data = (scale[:, None] * Ke.ravel()[None, :]).ravel()
-        K = sp.coo_matrix((data, (rows, cols)), shape=(ndof, ndof)).tocsr()
-        Kff = K[free][:, free].tocsr()
+    if assembled:
+        Kff = _assemble(st, Ke, scale)
         if not use_amg:
             # small model: sparse LU (symmetric ordering, no pivoting) is exact and quick
             lu = spla.splu(
@@ -235,20 +343,7 @@ def solve(
             )
             u[free] = lu.solve(f[free])
         else:
-            # medium model: CG preconditioned by smoothed-aggregation AMG, with rigid-body near-nullspace
-            pyamg = _pyamg()
-            xyz = node_coordinates(model).reshape(-1, 3)
-            xyz = xyz - xyz.mean(axis=0)
-            x, y, z = xyz.T
-            rbm = np.zeros((ndof, 6))
-            rbm[0::3, 0] = rbm[1::3, 1] = rbm[2::3, 2] = 1.0
-            rbm[0::3, 3], rbm[1::3, 3] = -y, x
-            rbm[1::3, 4], rbm[2::3, 4] = -z, y
-            rbm[0::3, 5], rbm[2::3, 5] = z, -x
-            ml = pyamg.smoothed_aggregation_solver(Kff, B=rbm[free], max_coarse=500)
-            sol, info = spla.cg(Kff, f[free], rtol=rel_tol, maxiter=max_iter, M=ml.aspreconditioner(cycle="V"))
-            converged = info == 0
-            u[free] = sol
+            u[free], converged = _amg_cg(model, Kff, f[free], st, cache, rel_tol, max_iter)
     else:
         diag = np.zeros(ndof)
         np.add.at(diag, edof.ravel(), (scale[:, None] * np.diag(Ke)[None, :]).ravel())
@@ -267,6 +362,7 @@ def solve(
         sol, info = spla.cg(A, f[free], rtol=rel_tol, maxiter=max_iter, M=M)
         converged = info == 0
         u[free] = sol
+    cache.u_prev = u
 
     # post-process
     D = _constitutive(E, nu)
@@ -293,3 +389,54 @@ def solve(
         converged=bool(converged),
         energy=energy,
     )
+
+
+def _amg_cg(
+    model: VoxelModel,
+    Kff: sp.csr_matrix,
+    b: np.ndarray,
+    st: _Structure,
+    cache: SolveCache,
+    rel_tol: float,
+    max_iter: int,
+) -> tuple[np.ndarray, bool]:
+    """CG preconditioned by smoothed-aggregation AMG (rigid-body near-nullspace)."""
+    pyamg = _pyamg()
+    x0 = cache.u_prev[st.free] if cache.u_prev is not None else None
+    # 3x3 nodal blocks (free dofs come in complete node triples): block smoothing and node-based coarsening
+    Kff = Kff.tobsr(blocksize=(3, 3))
+
+    def build() -> None:
+        # coarse_solver="splu": pyamg's default pseudo-inverse is a dense SVD that dominated run time
+        cache.ml = pyamg.smoothed_aggregation_solver(
+            Kff, B=_rigid_body_modes(model, st.ndof, st.free), max_coarse=500, coarse_solver="splu"
+        )
+        cache.ml_age = 0
+
+    def run() -> tuple[np.ndarray, int, int]:
+        count = [0]
+
+        def tick(_xk: np.ndarray) -> None:
+            count[0] += 1
+
+        sol, info = spla.cg(
+            Kff, b, x0=x0, rtol=rel_tol, maxiter=max_iter, M=cache.ml.aspreconditioner(cycle="V"), callback=tick
+        )
+        return sol, info, count[0]
+
+    fresh = cache.ml is None or cache.ml_age >= AMG_REUSE_SOLVES
+    if fresh:
+        build()
+    sol, info, iters = run()
+    if not fresh and info != 0:
+        # the old hierarchy no longer matches K: rebuild and redo this solve
+        build()
+        fresh = True
+        sol, info, iters = run()
+    if fresh:
+        cache.fresh_iters = iters
+    else:
+        cache.ml_age += 1
+        if iters > AMG_STALE_FACTOR * max(cache.fresh_iters, 1) + 3:
+            cache.ml_age = AMG_REUSE_SOLVES  # drifting: rebuild before the next solve
+    return sol, info == 0

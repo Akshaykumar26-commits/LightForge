@@ -76,6 +76,27 @@ def test_optimize_job_end_to_end(client, block_id):
     assert out.is_watertight and out.volume < 54000.0
 
 
+def test_optimize_job_passes_filter_radius_to_the_report(client, block_id):
+    fixed, load = _end_faces(client, block_id)
+    r = client.post(
+        "/optimize",
+        json={
+            "file_id": block_id,
+            "fixed_facet": fixed,
+            "load_facet": load,
+            "force": [0, 0, -500],
+            "method": "simp",
+            "resolution": 12,
+            "simp_iterations": 10,
+            "filter_radius_mm": 6.0,
+        },
+    )
+    assert r.status_code == 202
+    body = _wait(client, r.json()["job_id"])
+    assert body["status"] == "done", body["error"]
+    assert body["report"]["filter_radius_mm"] == pytest.approx(6.0)
+
+
 def test_optimize_rejects_bad_requests(client, block_id):
     fixed, load = _end_faces(client, block_id)
     base = {"file_id": block_id, "fixed_facet": fixed, "load_facet": load, "force": [0, 0, -1]}
@@ -83,6 +104,8 @@ def test_optimize_rejects_bad_requests(client, block_id):
     assert client.post("/optimize", json={**base, "force": [0, 0, 0]}).status_code == 400
     assert client.post("/optimize", json={**base, "material": "unobtainium"}).status_code == 400
     assert client.post("/optimize", json={**base, "resolution": 500}).status_code == 422
+    assert client.post("/optimize", json={**base, "filter_radius_mm": 0}).status_code == 422
+    assert client.post("/optimize", json={**base, "filter_radius_mm": -2.0}).status_code == 422
     assert client.post("/optimize", json={**base, "file_id": "deadbeef"}).status_code == 404
 
 

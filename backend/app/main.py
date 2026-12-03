@@ -112,6 +112,8 @@ class OptimizeRequest(BaseModel):
     resolution: int = Field(default=24, ge=12, le=48)
     target_mass_reduction: float = Field(default=0.4, ge=0.1, le=0.7)
     simp_iterations: int = Field(default=30, ge=10, le=80)
+    # SIMP filter radius in mm (about the thinnest member); unset keeps the default of 1.6 voxels
+    filter_radius_mm: float | None = Field(default=None, ge=0.1, le=200.0)
     min_safety_factor: float = Field(default=1.5, ge=1.0, le=10.0)
 
 
@@ -140,6 +142,7 @@ def _run_job(job: Job, req: OptimizeRequest) -> None:
             resolution=req.resolution,
             target_mass_reduction=req.target_mass_reduction,
             simp_iterations=req.simp_iterations,
+            filter_radius_mm=req.filter_radius_mm,
             min_safety_factor=req.min_safety_factor,
         )
 
