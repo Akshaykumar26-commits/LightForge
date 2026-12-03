@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useMemo } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import { Canvas, useLoader, useThree } from "@react-three/fiber";
 import { OrbitControls } from "@react-three/drei";
 import { BufferAttribute, Vector3 } from "three";
@@ -23,6 +23,7 @@ function Part({ url, color, opacity = 1 }) {
   return (
     <mesh geometry={geo}>
       <meshStandardMaterial
+        key={opacity < 1 ? "ghost" : "solid"}
         color={color}
         transparent={opacity < 1}
         opacity={opacity}
@@ -30,6 +31,38 @@ function Part({ url, color, opacity = 1 }) {
         metalness={0.1}
         depthWrite={opacity >= 1}
       />
+    </mesh>
+  );
+}
+
+/**
+ * The design while it is still being optimized. Each new preview is fetched and parsed on the side, and only
+ * swapped in when it is ready, so the part never flashes empty between updates.
+ */
+function LivePart({ url }) {
+  const [geo, setGeo] = useState(null);
+  useEffect(() => {
+    let stale = false;
+    fetch(url)
+      .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error("no preview"))))
+      .then((buffer) => {
+        if (stale) return;
+        const g = new STLLoader().parse(buffer);
+        g.computeVertexNormals();
+        setGeo((old) => {
+          old?.dispose();
+          return g;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      stale = true;
+    };
+  }, [url]);
+  if (!geo) return null;
+  return (
+    <mesh geometry={geo}>
+      <meshStandardMaterial color="#22c55e" roughness={0.55} metalness={0.1} />
     </mesh>
   );
 }
@@ -83,6 +116,7 @@ function PickablePart({ url, faceData, faceRoles, hover, onHover, onPick, pickab
       }
     >
       <meshStandardMaterial
+        key={opacity < 1 ? "ghost" : "solid"} // three.js does not recompile a material when `transparent` flips
         color="#ffffff"
         vertexColors
         transparent={opacity < 1}
@@ -127,6 +161,7 @@ export default function Viewer({
   picking,
   originalUrl,
   optimizedUrl,
+  liveUrl,
   view,
 }) {
   const { center, size, radius } = useMemo(() => {
@@ -141,9 +176,10 @@ export default function Viewer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [analysis.bbox_min.join(), analysis.bbox_max.join()]);
 
-  const showOriginal = view !== "optimized" || !optimizedUrl;
-  const showOptimized = optimizedUrl && view !== "original";
-  const ghost = showOptimized && view === "overlay";
+  const live = view === "live" && !!liveUrl;
+  const showOriginal = live || view !== "optimized" || !optimizedUrl;
+  const showOptimized = !live && optimizedUrl && view !== "original";
+  const ghost = live || (showOptimized && view === "overlay");
 
   return (
     <Canvas camera={{ up: [0, 0, 1], fov: 40, near: size / 100, far: size * 50 }} dpr={[1, 2]}>
@@ -165,6 +201,7 @@ export default function Viewer({
           />
         )}
         {showOptimized && <Part url={optimizedUrl} color="#22c55e" />}
+        {live && <LivePart url={liveUrl} />}
       </Suspense>
       <gridHelper args={[size * 3, 12, "#64748b", "#334155"]} position={[center[0], center[1], analysis.bbox_min[2] - size * 0.01]} rotation={[Math.PI / 2, 0, 0]} />
       <OrbitControls makeDefault target={center} enableDamping />

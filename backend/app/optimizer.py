@@ -61,6 +61,36 @@ def effective_filter_radius(params: OptimizeParams, h: float) -> tuple[float, st
     return radius, None
 
 
+class Cancelled(Exception):
+    """Raised inside the optimizer when the caller asked it to stop."""
+
+
+@dataclass
+class Monitor:
+    """Hooks for watching (and stopping) an optimization while it runs. All are optional."""
+
+    on_iteration: Callable[[dict], None] | None = None  # attempt, iteration, compliance, volume_fraction, change
+    wants_snapshot: Callable[[], bool] | None = None  # asked each iteration: should a design preview be made now?
+    on_snapshot: Callable[[trimesh.Trimesh], None] | None = None  # the current design as a mesh
+    is_cancelled: Callable[[], bool] | None = None  # checked every iteration
+
+    def iteration(self, info: dict) -> None:
+        if self.on_iteration:
+            self.on_iteration(info)
+
+    def cancelled(self) -> bool:
+        return bool(self.is_cancelled and self.is_cancelled())
+
+
+def density_to_mesh(density: np.ndarray, h: float, origin: np.ndarray) -> trimesh.Trimesh | None:
+    """Surface of a design at density 0.5, for the live preview (None while nothing is solid yet)."""
+    field_ = np.pad(density, 1)
+    if field_.max() < 0.5 or field_.min() > 0.5:
+        return None
+    verts, faces, _, _ = measure.marching_cubes(field_, level=0.5, spacing=(h, h, h))
+    return trimesh.Trimesh(verts + origin + 0.5 * h - h, faces, process=False)
+
+
 def estimate_size(mesh: trimesh.Trimesh, resolution: int, max_elements: int | None = None) -> dict:
     """Voxel count a job would need, and the finest resolution that stays under `max_elements`.
 
@@ -217,6 +247,8 @@ def simp_design(
     target_reduction: float,
     params: OptimizeParams,
     progress: Callable[[str, float], None] | None = None,
+    monitor: Monitor | None = None,
+    attempt: int = 1,
 ) -> np.ndarray:
     """Minimum-compliance topology optimization (SIMP + density filter + OC update).
 
@@ -248,6 +280,8 @@ def simp_design(
     xphys = filt(x)
     move = 0.2
     for it in range(params.simp_iterations):
+        if monitor and monitor.cancelled():
+            raise Cancelled()
         if progress:
             progress(f"topology optimization {it + 1}/{params.simp_iterations}", 0.3 + 0.55 * it / params.simp_iterations)
         scale = np.where(domain, emin + (1 - emin) * xphys**p, 0.0)
@@ -271,6 +305,21 @@ def simp_design(
         change = float(np.abs(xnew - x).max())
         x = xnew
         xphys = filt(x)
+        if monitor:
+            monitor.iteration(
+                {
+                    "attempt": attempt,
+                    "iteration": it + 1,
+                    "compliance": float(res.compliance),
+                    "volume_fraction": float(xphys[domain].sum() / n_domain),
+                    "solid_fraction": float((xphys[domain] > 0.5).mean()),  # what the preview shows as solid
+                    "change": change,
+                }
+            )
+            if monitor.on_snapshot and monitor.wants_snapshot and monitor.wants_snapshot():
+                preview = density_to_mesh(xphys * dom_f, model.h, model.origin)
+                if preview is not None:
+                    monitor.on_snapshot(preview)
         if change < 0.01 and it > 10:
             break
 
@@ -339,6 +388,7 @@ def optimize(
     force: tuple[float, float, float],
     params: OptimizeParams | None = None,
     progress: Callable[[str, float], None] | None = None,
+    monitor: Monitor | None = None,
 ) -> OptimizeResult:
     """One fixed flat face, one loaded flat face and one force: the simple case of `optimize_setup`."""
     n_facets = len(mesh.facets)
@@ -350,7 +400,7 @@ def optimize(
     face_of_triangle[mesh.facets[fixed_facet]] = 0
     face_of_triangle[mesh.facets[load_facet]] = 1
     setup = Setup([Support([0])], [Load([1], "force", tuple(float(c) for c in force))])
-    return optimize_setup(mesh, material, setup, face_of_triangle, params, progress)
+    return optimize_setup(mesh, material, setup, face_of_triangle, params, progress, monitor)
 
 
 def optimize_setup(
@@ -360,6 +410,7 @@ def optimize_setup(
     face_of_triangle: np.ndarray,
     params: OptimizeParams | None = None,
     progress: Callable[[str, float], None] | None = None,
+    monitor: Monitor | None = None,
 ) -> OptimizeResult:
     """Lighten a part held and loaded on any number of faces.
 
@@ -416,7 +467,7 @@ def optimize_setup(
         if params.method == "gyroid":
             solid2 = build_lightweight(model, base.von_mises, keep, target, params, cell_mm)
         elif params.method == "simp":
-            solid2 = simp_design(model, material, bc, keep_supports, keep_loads, target, params, progress)
+            solid2 = simp_design(model, material, bc, keep_supports, keep_loads, target, params, progress, monitor, n_try + 1)
         else:
             raise ValueError(f"unknown method '{params.method}', use 'simp' or 'gyroid'")
         m2 = VoxelModel(solid=solid2, origin=model.origin, h=h)
