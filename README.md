@@ -81,10 +81,12 @@ samples/    small test STLs
 cd backend
 python -m venv .venv
 .venv\Scripts\activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 uvicorn app.main:app --reload
 pytest
 ```
+
+`requirements.txt` has only what the server needs; `requirements-dev.txt` adds the test tools.
 
 ## Run the frontend
 
@@ -95,6 +97,25 @@ npm run dev
 ```
 
 Set `VITE_API_URL` if the backend is not on `http://127.0.0.1:8000`.
+
+## Run it in one container
+
+```powershell
+docker build -t lightforge .
+docker run --rm -p 7860:7860 lightforge
+```
+
+Open http://localhost:7860: the image builds the web UI and serves it together with the API, so there is no CORS setup. Settings are environment variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LIGHTFORGE_DATA_DIR` | `backend/data` (`/tmp/lightforge` in the image) | Where uploads and job outputs are stored |
+| `LIGHTFORGE_CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Origins allowed to call the API from a browser; only needed when the UI is hosted elsewhere |
+| `LIGHTFORGE_MAX_UPLOAD_MB` | `50` | Largest accepted upload |
+| `LIGHTFORGE_STATIC_DIR` | unset | A built `frontend/dist` to serve at `/` (set in the image) |
+| `PORT` | `7860` | Port inside the container |
+
+GitHub Actions (`.github/workflows/ci.yml`) runs the backend tests, builds the frontend and builds and smoke-tests this image on every pull request.
 
 ## License
 

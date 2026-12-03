@@ -156,3 +156,37 @@ def test_rejects_bad_extension_and_bad_id(client):
     assert r.status_code == 400
     assert client.get("/analyze/..%2F..%2Fetc").status_code in (400, 404)
     assert client.get("/analyze/deadbeef").status_code == 404
+
+
+def test_environment_settings_and_one_container_ui(tmp_path):
+    """LIGHTFORGE_* variables are read at import, so check them in a fresh interpreter."""
+    import os
+    import subprocess
+    import sys
+
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text('<div id="root"></div>')
+    code = (
+        "from fastapi.testclient import TestClient\n"
+        "from app import main\n"
+        "c = TestClient(main.app)\n"
+        "assert c.get('/health').json() == {'status': 'ok'}\n"  # API routes win over the static mount
+        "assert c.get('/samples').json()[0]['id']\n"
+        "assert 'id=\"root\"' in c.get('/').text\n"
+        "assert c.get('/jobs/nope').status_code == 404\n"
+        "ok = c.get('/health', headers={'Origin': 'https://a.example'}).headers.get('access-control-allow-origin')\n"
+        "bad = c.get('/health', headers={'Origin': 'https://evil.example'}).headers.get('access-control-allow-origin')\n"
+        "assert ok == 'https://a.example' and bad is None\n"
+        "assert main.MAX_BYTES == 5 * 1024 * 1024 and str(main.DATA_DIR) == r'" + str(tmp_path / "d") + "'\n"
+    )
+    env = {
+        **os.environ,
+        "LIGHTFORGE_STATIC_DIR": str(dist),
+        "LIGHTFORGE_DATA_DIR": str(tmp_path / "d"),
+        "LIGHTFORGE_CORS_ORIGINS": "https://a.example, https://b.example",
+        "LIGHTFORGE_MAX_UPLOAD_MB": "5",
+    }
+    backend = Path(__file__).resolve().parent.parent
+    out = subprocess.run([sys.executable, "-c", code], cwd=backend, env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
