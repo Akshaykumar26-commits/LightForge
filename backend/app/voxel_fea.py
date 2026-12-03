@@ -22,7 +22,17 @@ _OFFSETS = np.array(
 )
 _SIGNS = 2.0 * _OFFSETS - 1.0
 
-DIRECT_SOLVE_MAX_ELEMENTS = 20000
+DIRECT_SOLVE_MAX_ELEMENTS = 2500  # sparse LU below this (fill-in makes it slow above)
+AMG_MAX_ELEMENTS = 60000  # AMG-preconditioned CG below this (assembled matrix); matrix-free CG above
+
+
+def _pyamg():
+    try:
+        import pyamg
+
+        return pyamg
+    except ImportError:
+        return None
 
 
 @dataclass
@@ -49,6 +59,7 @@ class FEAResult:
     von_mises: np.ndarray  # (nx, ny, nz), MPa, zero in void
     volume_mm3: float
     converged: bool
+    energy: np.ndarray | None = None  # (nx, ny, nz) element strain energy x2
 
 
 # ---------------------------------------------------------------- voxelization
@@ -159,10 +170,12 @@ def solve(
     force: tuple[float, float, float],
     rel_tol: float = 1e-8,
     max_iter: int = 20000,
+    modulus_scale: np.ndarray | None = None,
 ) -> FEAResult:
     """Solve K u = f. `fixed_nodes`/`load_nodes` are bool arrays of shape (nx+1, ny+1, nz+1).
 
-    The total `force` (N) is spread equally over `load_nodes`.
+    The total `force` (N) is spread equally over `load_nodes`. `modulus_scale` (nx, ny, nz)
+    optionally multiplies each element's stiffness (used by topology optimization).
     """
     solid = model.solid
     nx, ny, nz = solid.shape
@@ -180,6 +193,7 @@ def solve(
         el[:, 2, None] + _OFFSETS[None, :, 2],
     ]  # (n_el, 8)
     edof = (3 * corner_ids[:, :, None] + np.arange(3)[None, None, :]).reshape(len(el), 24)
+    scale = np.ones(len(el)) if modulus_scale is None else modulus_scale[el[:, 0], el[:, 1], el[:, 2]]
 
     n_nodes = ids.size
     ndof = 3 * n_nodes
@@ -203,23 +217,48 @@ def solve(
     u = np.zeros(ndof)
     converged = True
 
-    if len(el) <= DIRECT_SOLVE_MAX_ELEMENTS:
+    n_el = len(el)
+    use_amg = DIRECT_SOLVE_MAX_ELEMENTS < n_el <= AMG_MAX_ELEMENTS and _pyamg() is not None
+    if n_el <= DIRECT_SOLVE_MAX_ELEMENTS or use_amg:
         rows = np.repeat(edof, 24, axis=1).ravel()
         cols = np.tile(edof, (1, 24)).ravel()
-        data = np.tile(Ke.ravel(), len(el))
+        data = (scale[:, None] * Ke.ravel()[None, :]).ravel()
         K = sp.coo_matrix((data, (rows, cols)), shape=(ndof, ndof)).tocsr()
-        Kff = K[free][:, free]
-        u[free] = spla.spsolve(Kff.tocsc(), f[free])
+        Kff = K[free][:, free].tocsr()
+        if not use_amg:
+            # small model: sparse LU (symmetric ordering, no pivoting) is exact and quick
+            lu = spla.splu(
+                Kff.tocsc(),
+                permc_spec="MMD_AT_PLUS_A",
+                diag_pivot_thresh=0.0,
+                options={"SymmetricMode": True},
+            )
+            u[free] = lu.solve(f[free])
+        else:
+            # medium model: CG preconditioned by smoothed-aggregation AMG, with rigid-body near-nullspace
+            pyamg = _pyamg()
+            xyz = node_coordinates(model).reshape(-1, 3)
+            xyz = xyz - xyz.mean(axis=0)
+            x, y, z = xyz.T
+            rbm = np.zeros((ndof, 6))
+            rbm[0::3, 0] = rbm[1::3, 1] = rbm[2::3, 2] = 1.0
+            rbm[0::3, 3], rbm[1::3, 3] = -y, x
+            rbm[1::3, 4], rbm[2::3, 4] = -z, y
+            rbm[0::3, 5], rbm[2::3, 5] = z, -x
+            ml = pyamg.smoothed_aggregation_solver(Kff, B=rbm[free], max_coarse=500)
+            sol, info = spla.cg(Kff, f[free], rtol=rel_tol, maxiter=max_iter, M=ml.aspreconditioner(cycle="V"))
+            converged = info == 0
+            u[free] = sol
     else:
         diag = np.zeros(ndof)
-        np.add.at(diag, edof.ravel(), np.tile(np.diag(Ke), len(el)))
+        np.add.at(diag, edof.ravel(), (scale[:, None] * np.diag(Ke)[None, :]).ravel())
         d_free = diag[free]
         n_free = len(free)
 
         def matvec(x: np.ndarray) -> np.ndarray:
             full = np.zeros(ndof)
             full[free] = x
-            fe = full[edof] @ Ke  # Ke symmetric
+            fe = (full[edof] @ Ke) * scale[:, None]  # Ke symmetric
             y = np.bincount(edof.ravel(), weights=fe.ravel(), minlength=ndof)
             return y[free]
 
@@ -233,11 +272,13 @@ def solve(
     D = _constitutive(E, nu)
     B0 = _b_matrix(0.0, 0.0, 0.0, model.h)
     ue = u[edof]  # (n_el, 24)
-    sig = ue @ (D @ B0).T  # (n_el, 6)
+    sig = (ue @ (D @ B0).T) * scale[:, None]  # (n_el, 6)
     sx, sy, sz, tyz, txz, txy = sig.T
     vm = np.sqrt(0.5 * ((sx - sy) ** 2 + (sy - sz) ** 2 + (sz - sx) ** 2) + 3 * (txy**2 + tyz**2 + txz**2))
     vm_grid = np.zeros(solid.shape)
     vm_grid[el[:, 0], el[:, 1], el[:, 2]] = vm
+    energy = np.zeros(solid.shape)  # u_e^T Ke u_e at unit modulus scale, for sensitivities
+    energy[el[:, 0], el[:, 1], el[:, 2]] = ((ue @ Ke) * ue).sum(axis=1)
 
     compliance = float(f @ u)
     f_total = float(np.linalg.norm(force))
@@ -250,4 +291,5 @@ def solve(
         von_mises=vm_grid,
         volume_mm3=model.volume_mm3,
         converged=bool(converged),
+        energy=energy,
     )

@@ -26,10 +26,28 @@ def test_gyroid_is_periodic():
     assert np.allclose(g[:10], g[10:], atol=1e-9)  # period of 10 voxels along x
 
 
+def _run(block, method, resolution, **kw):
+    fixed = _facet_with_normal(block, [-1, 0, 0])
+    load = _facet_with_normal(block, [1, 0, 0])
+    params = OptimizeParams(method=method, resolution=resolution, target_mass_reduction=0.4, **kw)
+    return optimize(block, get_material("al6061"), fixed, load, (0, 0, -500.0), params)
+
+
+def test_simp_beats_gyroid_on_stiffness_per_mass(block):
+    # each method at a resolution where it is meaningful: gyroid needs more voxels for its skin and cells
+    simp = _run(block, "simp", 16, simp_iterations=25, bc_keep_voxels=1.0).report()
+    gyro = _run(block, "gyroid", 24).report()
+    for rep in (simp, gyro):
+        assert rep["mass_reduction_pct"] == pytest.approx(40.0, abs=10.0)
+        assert rep["passed"] is True
+    assert simp["specific_stiffness_gain_pct"] > gyro["specific_stiffness_gain_pct"] + 15.0
+    assert simp["specific_strength_gain_pct"] > gyro["specific_strength_gain_pct"]
+
+
 def test_optimize_cantilever_block_reduces_mass_and_is_checked(block):
     fixed = _facet_with_normal(block, [-1, 0, 0])
     load = _facet_with_normal(block, [1, 0, 0])
-    params = OptimizeParams(resolution=32, target_mass_reduction=0.4)
+    params = OptimizeParams(method="gyroid", resolution=32, target_mass_reduction=0.4)
     res = optimize(block, get_material("al6061"), fixed, load, (0, 0, -500.0), params)
     rep = res.report()
     assert rep["mass_reduction_pct"] == pytest.approx(40.0, abs=10.0)
