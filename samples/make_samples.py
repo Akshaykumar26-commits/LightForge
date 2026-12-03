@@ -1,35 +1,24 @@
-"""Generate small sample STLs (millimetres). Run: python samples/make_samples.py"""
+"""Write the built-in sample parts (millimetres) as STL files next to this script.
+
+Run from the repository root:  backend/.venv/Scripts/python samples/make_samples.py
+The same shapes are served by the API at /samples, so this is only for people who want the files.
+"""
+import sys
 from pathlib import Path
 
 import trimesh
 
-out = Path(__file__).parent
+here = Path(__file__).parent
+sys.path.insert(0, str(here.parent / "backend"))
 
-
-def beam() -> trimesh.Trimesh:
-    # 100 x 10 x 10 mm cantilever beam
-    m = trimesh.creation.box(extents=(100, 10, 10))
-    m.apply_translation((50, 5, 5))
-    return m
-
-
-def bracket() -> trimesh.Trimesh:
-    # L-bracket with a mounting hole in the vertical plate
-    base = trimesh.creation.box(extents=(60, 40, 8))
-    base.apply_translation((30, 20, 4))
-    wall = trimesh.creation.box(extents=(8, 40, 50))
-    wall.apply_translation((4, 20, 25))
-    m = base.union(wall)
-    hole = trimesh.creation.cylinder(radius=6, height=20, transform=trimesh.transformations.rotation_matrix(1.5708, [0, 1, 0]))
-    hole.apply_translation((4, 20, 38))
-    return m.difference(hole)
-
+from app.samples import SAMPLES, build_sample  # noqa: E402
 
 if __name__ == "__main__":
-    beam().export(out / "beam.stl")
-    try:
-        bracket().export(out / "bracket.stl")
-    except Exception as exc:  # boolean ops need an engine (manifold3d); fall back to a plain block
-        print("bracket boolean failed, writing plain block:", exc)
-        trimesh.creation.box(extents=(60, 40, 30)).export(out / "bracket.stl")
-    print("samples written to", out)
+    for sample_id in SAMPLES:
+        build_sample(sample_id).export(here / f"{sample_id}.stl")
+        print("wrote", f"{sample_id}.stl")
+    # a slender 100 x 10 x 10 mm beam, handy for testing thin-part warnings
+    beam = trimesh.creation.box(extents=(100, 10, 10))
+    beam.apply_translation(-beam.bounds[0])
+    beam.export(here / "beam.stl")
+    print("wrote beam.stl")

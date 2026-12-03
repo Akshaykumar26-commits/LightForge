@@ -5,8 +5,9 @@ import {
   downloadUrl,
   getJob,
   getMaterials,
+  fetchSample,
+  getSamples,
   meshUrl,
-  sampleBlockFile,
   startOptimize,
   uploadFile,
 } from "./api.js";
@@ -53,14 +54,32 @@ export default function App() {
   const [view, setView] = useState("overlay");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [samples, setSamples] = useState([]);
+  const [sampleId, setSampleId] = useState("");
   const fileInput = useRef(null);
 
   useEffect(() => {
     getMaterials().then(setMaterials).catch(() => setError("Cannot reach the LightForge backend. Is it running on port 8000?"));
+    getSamples().then(setSamples).catch(() => {});
   }, []);
 
+  const sample = samples.find((s) => s.id === sampleId);
+
+  /** Face whose normal best matches `normal`, ignoring `exclude`; null if nothing is close. */
+  const closestFace = (faces, normal, exclude) => {
+    const len = Math.hypot(...normal) || 1;
+    let best = null;
+    let bestScore = 0.9;
+    for (const f of faces) {
+      if (f.index === exclude) continue;
+      const score = f.normal.reduce((s, c, i) => s + (c * normal[i]) / len, 0);
+      if (score > bestScore) [best, bestScore] = [f, score];
+    }
+    return best;
+  };
+
   const loadFile = useCallback(
-    async (f) => {
+    async (f, hint = null) => {
       setError("");
       setBusy(true);
       setJob(null);
@@ -81,7 +100,16 @@ export default function App() {
             break;
           }
         }
-        if (pair) setRoles({ fixed: pair[0].index, load: pair[1].index });
+        if (hint) {
+          // a built-in sample knows how it is meant to be tested
+          const fixedFace = closestFace(faces, hint.fixed_normal);
+          const loadFace = fixedFace && closestFace(faces, hint.load_normal, fixedFace.index);
+          if (fixedFace && loadFace) setRoles({ fixed: fixedFace.index, load: loadFace.index });
+          setDirection(hint.direction);
+        } else {
+          if (pair) setRoles({ fixed: pair[0].index, load: pair[1].index });
+          setDirection("into");
+        }
         setAssign("load");
       } catch (e) {
         setError(e.message);
@@ -172,9 +200,33 @@ export default function App() {
           <h2>1. Part</h2>
           <div className="row">
             <button onClick={() => fileInput.current?.click()} disabled={busy || running}>Upload STL / OBJ</button>
-            <button className="secondary" onClick={() => loadFile(sampleBlockFile())} disabled={busy || running}>Try sample block</button>
             <input ref={fileInput} type="file" accept=".stl,.obj,.ply,.3mf,.off" hidden onChange={(e) => e.target.files[0] && loadFile(e.target.files[0])} />
           </div>
+          {samples.length > 0 && (
+            <div className="row sample-row">
+              <label>
+                Or try a sample shape
+                <select value={sampleId} onChange={(e) => setSampleId(e.target.value)} disabled={busy || running}>
+                  <option value="">Choose a sample…</option>
+                  {samples.map((s) => <option key={s.id} value={s.id}>{s.title}</option>)}
+                </select>
+              </label>
+              <button
+                className="secondary"
+                disabled={!sample || busy || running}
+                onClick={async () => {
+                  try {
+                    await loadFile(await fetchSample(sample.id), sample);
+                  } catch (e) {
+                    setError(e.message);
+                  }
+                }}
+              >
+                Load
+              </button>
+            </div>
+          )}
+          {sample && <p className="muted">{sample.description}</p>}
           <label>
             Material
             <select value={material} onChange={(e) => setMaterial(e.target.value)} disabled={running}>
