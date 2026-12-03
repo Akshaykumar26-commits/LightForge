@@ -4,6 +4,7 @@ import {
   analyze,
   downloadUrl,
   getJob,
+  getEstimate,
   getMaterials,
   fetchSample,
   getSamples,
@@ -140,8 +141,24 @@ export default function App() {
     return (n[i] < 0 ? "-" : "+") + "XYZ"[i];
   };
 
+  // how many voxel elements this resolution needs, and whether the server will take it
+  const [estimate, setEstimate] = useState(null);
+  useEffect(() => {
+    setEstimate(null);
+    if (!file || !analysis?.watertight || resolution < 12 || resolution > 48) return;
+    let stale = false;
+    const t = setTimeout(() => {
+      getEstimate(file.id, resolution).then((e) => !stale && setEstimate(e)).catch(() => {});
+    }, 300);
+    return () => {
+      stale = true;
+      clearTimeout(t);
+    };
+  }, [file, analysis, resolution]);
+
   const loadFace = analysis?.flat_faces.find((f) => f.index === roles.load);
-  const ready = analysis?.watertight && roles.fixed != null && roles.load != null && magnitude > 0;
+  const tooBig = estimate?.fits === false;
+  const ready = analysis?.watertight && roles.fixed != null && roles.load != null && magnitude > 0 && !tooBig;
   const running = job && (job.status === "queued" || job.status === "running");
 
   async function run() {
@@ -321,6 +338,12 @@ export default function App() {
             <p className="muted">
               Higher resolution is more accurate but slower. {method === "simp" && "Setting the smallest feature in mm keeps the thinnest member the same when you change the resolution; it cannot be finer than one voxel."}
             </p>
+            {estimate && (
+              <p className={tooBig ? "banner warn" : "muted"}>
+                About {estimate.elements.toLocaleString()} voxel elements ({estimate.voxel_size_mm.toFixed(2)} mm voxels).
+                {tooBig && ` Too many for this server (limit ${estimate.max_elements.toLocaleString()}): use a resolution of ${estimate.max_resolution} or lower.`}
+              </p>
+            )}
             <button className="primary" onClick={run} disabled={!ready || running}>{running ? "Working…" : "Make it lighter"}</button>
             {running && (
               <div className="progress" role="progressbar" aria-valuenow={Math.round(job.fraction * 100)}>

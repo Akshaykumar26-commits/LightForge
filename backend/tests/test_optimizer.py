@@ -3,7 +3,7 @@ import pytest
 import trimesh
 
 from app.materials import get_material
-from app.optimizer import OptimizeParams, effective_filter_radius, gyroid, optimize
+from app.optimizer import OptimizeParams, effective_filter_radius, estimate_size, gyroid, optimize
 
 
 def _facet_with_normal(mesh: trimesh.Trimesh, normal) -> int:
@@ -129,3 +129,24 @@ def test_rejects_same_face_and_non_watertight(block):
     open_mesh.update_faces(np.arange(len(open_mesh.faces)) != 0)
     with pytest.raises(ValueError):
         optimize(open_mesh, get_material("pla"), 0, 1, (0, 0, -1))
+
+
+def test_estimate_size_is_close_to_the_real_voxel_count(block):
+    from app.voxel_fea import pitch_for_resolution, voxelize
+
+    for resolution in (16, 24):
+        est = estimate_size(block, resolution, max_elements=10_000)
+        real = int(voxelize(block, pitch_for_resolution(block, resolution)).solid.sum())
+        assert est["elements"] == pytest.approx(real, rel=0.05)
+        assert est["fits"] == (est["elements"] <= 10_000)
+    # the advertised finest resolution really fits
+    best = estimate_size(block, 24, max_elements=3000)["max_resolution"]
+    assert estimate_size(block, best, max_elements=3000)["elements"] <= 3000 * 1.05
+
+
+def test_max_elements_refuses_oversized_models_before_solving(block):
+    fixed = _facet_with_normal(block, [-1, 0, 0])
+    load = _facet_with_normal(block, [1, 0, 0])
+    params = OptimizeParams(method="gyroid", resolution=24, max_elements=500)
+    with pytest.raises(ValueError, match="voxel elements"):
+        optimize(block, get_material("al6061"), fixed, load, (0, 0, -500.0), params)

@@ -2,20 +2,22 @@
 from __future__ import annotations
 
 import os
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from .geometry import analyse, load_mesh, repair_mesh
 from .materials import MATERIALS, get_material
-from .optimizer import OptimizeParams, optimize
+from .limits import RateLimiter, client_ip, remove_older_than
+from .optimizer import OptimizeParams, estimate_size, optimize
 from .samples import SAMPLES, build_sample
 
 # Deployment settings come from the environment; the defaults are right for local development.
@@ -23,6 +25,11 @@ from .samples import SAMPLES, build_sample
 #   LIGHTFORGE_CORS_ORIGINS    comma-separated origins allowed to call the API from a browser
 #   LIGHTFORGE_MAX_UPLOAD_MB   largest accepted upload
 #   LIGHTFORGE_STATIC_DIR      a built frontend (frontend/dist) to serve at "/", for one-container deployments
+#   LIGHTFORGE_MAX_ELEMENTS    largest voxel model a job may need (about 60000 solves in seconds per iteration)
+#   LIGHTFORGE_MAX_PENDING     queued plus running jobs before new ones get 503
+#   LIGHTFORGE_UPLOADS_PER_HOUR / LIGHTFORGE_JOBS_PER_HOUR   per-client limits, 0 turns a limit off
+#   LIGHTFORGE_TRUSTED_PROXIES how many reverse proxies sit in front (reads X-Forwarded-For); 0 = none
+#   LIGHTFORGE_RETENTION_HOURS uploads and results older than this are deleted
 DATA_DIR = Path(os.environ.get("LIGHTFORGE_DATA_DIR") or Path(__file__).resolve().parent.parent / "data")
 UPLOAD_DIR = DATA_DIR / "uploads"
 ALLOWED = {".stl", ".obj", ".ply", ".3mf", ".off"}
@@ -34,6 +41,12 @@ CORS_ORIGINS = [
     if o.strip()
 ]
 STATIC_DIR = Path(os.environ["LIGHTFORGE_STATIC_DIR"]) if os.environ.get("LIGHTFORGE_STATIC_DIR") else None
+MAX_ELEMENTS = int(os.environ.get("LIGHTFORGE_MAX_ELEMENTS", "60000"))
+MAX_PENDING = int(os.environ.get("LIGHTFORGE_MAX_PENDING", "6"))
+TRUSTED_PROXIES = int(os.environ.get("LIGHTFORGE_TRUSTED_PROXIES", "0"))
+RETENTION_S = float(os.environ.get("LIGHTFORGE_RETENTION_HOURS", "6")) * 3600
+UPLOAD_LIMITER = RateLimiter(int(os.environ.get("LIGHTFORGE_UPLOADS_PER_HOUR", "60")), 3600)
+JOB_LIMITER = RateLimiter(int(os.environ.get("LIGHTFORGE_JOBS_PER_HOUR", "20")), 3600)
 
 app = FastAPI(title="LightForge", version="0.1.0")
 app.add_middleware(
@@ -42,6 +55,31 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _limit(limiter: RateLimiter, request: Request) -> None:
+    ip = client_ip(
+        request.client.host if request.client else None, request.headers.get("x-forwarded-for"), TRUSTED_PROXIES
+    )
+    wait = limiter.check(ip)
+    if wait > 0:
+        raise HTTPException(429, f"Too many requests; try again in {int(wait) + 1} s.", headers={"Retry-After": str(int(wait) + 1)})
+
+
+_last_sweep = 0.0
+
+
+def _sweep() -> None:
+    """Delete uploads and results past the retention time, and forget finished jobs. At most every 5 minutes."""
+    global _last_sweep
+    now = time.time()
+    if now - _last_sweep < 300:
+        return
+    _last_sweep = now
+    remove_older_than([UPLOAD_DIR, DATA_DIR / "jobs"], RETENTION_S, now)
+    for job_id, job in list(JOBS.items()):
+        if job.status in ("done", "error") and now - job.created > RETENTION_S:
+            JOBS.pop(job_id, None)
 
 
 @app.get("/health")
@@ -77,7 +115,9 @@ def _upload_path(file_id: str) -> Path:
 
 
 @app.post("/upload")
-async def upload(file: UploadFile = File(...)) -> dict:
+async def upload(request: Request, file: UploadFile = File(...)) -> dict:
+    _limit(UPLOAD_LIMITER, request)
+    _sweep()
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in ALLOWED:
         raise HTTPException(400, f"unsupported file type '{suffix}', use one of {sorted(ALLOWED)}")
@@ -114,6 +154,15 @@ def mesh_file(file_id: str) -> Response:
     return Response(mesh.export(file_type="stl"), media_type="model/stl")
 
 
+@app.get("/estimate/{file_id}")
+def estimate(file_id: str, resolution: int = 24) -> dict:
+    """How many voxel elements a job at this resolution needs, and whether the server will accept it."""
+    if not 12 <= resolution <= 48:
+        raise HTTPException(422, "resolution must be between 12 and 48")
+    mesh, _ = repair_mesh(load_mesh(_upload_path(file_id)))
+    return estimate_size(mesh, resolution, MAX_ELEMENTS)
+
+
 # ------------------------------------------------------------------ optimize jobs
 class OptimizeRequest(BaseModel):
     file_id: str
@@ -139,6 +188,7 @@ class Job:
     report: dict | None = None
     error: str | None = None
     output: Path | None = None
+    created: float = field(default_factory=time.time)
 
 
 JOBS: dict[str, Job] = {}
@@ -157,6 +207,7 @@ def _run_job(job: Job, req: OptimizeRequest) -> None:
             simp_iterations=req.simp_iterations,
             filter_radius_mm=req.filter_radius_mm,
             min_safety_factor=req.min_safety_factor,
+            max_elements=MAX_ELEMENTS,
         )
 
         def progress(msg: str, frac: float) -> None:
@@ -176,8 +227,10 @@ def _run_job(job: Job, req: OptimizeRequest) -> None:
 
 
 @app.post("/optimize", status_code=202)
-def start_optimize(req: OptimizeRequest) -> dict:
-    _upload_path(req.file_id)  # 404 early on unknown ids
+def start_optimize(req: OptimizeRequest, request: Request) -> dict:
+    _limit(JOB_LIMITER, request)
+    _sweep()
+    path = _upload_path(req.file_id)  # 404 early on unknown ids
     try:
         get_material(req.material)
     except ValueError as exc:
@@ -186,6 +239,16 @@ def start_optimize(req: OptimizeRequest) -> dict:
         raise HTTPException(400, "force must be non-zero")
     if req.fixed_facet == req.load_facet:
         raise HTTPException(400, "fixed and loaded faces must be different")
+    if sum(j.status in ("queued", "running") for j in JOBS.values()) >= MAX_PENDING:
+        raise HTTPException(503, "The server is busy with other jobs; try again in a few minutes.", headers={"Retry-After": "60"})
+    # refuse jobs the solver could not finish in reasonable time, with advice, before they queue
+    est = estimate_size(repair_mesh(load_mesh(path))[0], req.resolution, MAX_ELEMENTS)
+    if est["elements"] > 1.05 * MAX_ELEMENTS:
+        raise HTTPException(
+            400,
+            f"At resolution {req.resolution} this part needs about {est['elements']:,} voxel elements; "
+            f"the limit is {MAX_ELEMENTS:,}. Use a resolution of {est['max_resolution']} or lower.",
+        )
     job = Job(id=uuid.uuid4().hex)
     JOBS[job.id] = job
     EXECUTOR.submit(_run_job, job, req)
@@ -216,6 +279,8 @@ def download(job_id: str) -> FileResponse:
     j = _job(job_id)
     if j.status != "done" or j.output is None:
         raise HTTPException(409, "job is not finished")
+    if not j.output.exists():
+        raise HTTPException(410, "this result has expired and was deleted; run the optimization again")
     return FileResponse(j.output, media_type="model/stl", filename="lightforge_optimized.stl")
 
 

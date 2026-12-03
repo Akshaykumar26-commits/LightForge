@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 from app import main
 from app.geometry import analyse, load_mesh, repair_mesh
+from app.limits import RateLimiter
 from app.materials import get_material
 
 
@@ -13,6 +14,11 @@ from app.materials import get_material
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "DATA_DIR", tmp_path)
     monkeypatch.setattr(main, "UPLOAD_DIR", tmp_path / "uploads")
+    # every test starts with no limits, no jobs and no recent sweep; limit tests set their own
+    monkeypatch.setattr(main, "UPLOAD_LIMITER", RateLimiter(0, 1))
+    monkeypatch.setattr(main, "JOB_LIMITER", RateLimiter(0, 1))
+    monkeypatch.setattr(main, "JOBS", {})
+    monkeypatch.setattr(main, "_last_sweep", 0.0)
     return TestClient(main.app)
 
 
@@ -190,3 +196,93 @@ def test_environment_settings_and_one_container_ui(tmp_path):
     backend = Path(__file__).resolve().parent.parent
     out = subprocess.run([sys.executable, "-c", code], cwd=backend, env=env, capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
+
+
+class _NoRun:
+    """Stands in for the worker pool so queued jobs stay queued."""
+
+    def submit(self, *args, **kwargs):
+        return None
+
+
+def _job_body(file_id, fixed, load, **extra):
+    return {"file_id": file_id, "fixed_facet": fixed, "load_facet": load, "force": [0, 0, -100], "method": "gyroid", **extra}
+
+
+def test_estimate_reports_voxel_count_and_the_finest_resolution_that_fits(client, block_id, monkeypatch):
+    monkeypatch.setattr(main, "MAX_ELEMENTS", 5000)
+    e = client.get(f"/estimate/{block_id}", params={"resolution": 24}).json()
+    assert e["elements"] == pytest.approx(24 * 12 * 12, rel=0.02)  # 60 x 30 x 30 mm at 2.5 mm voxels
+    assert e["fits"] is True and e["voxel_size_mm"] == pytest.approx(2.5)
+    big = client.get(f"/estimate/{block_id}", params={"resolution": 40}).json()
+    assert big["fits"] is False and big["max_resolution"] == 27
+    assert client.get(f"/estimate/{block_id}", params={"resolution": 5}).status_code == 422
+    assert client.get("/estimate/deadbeef").status_code == 404
+
+
+def test_oversized_job_is_refused_with_advice(client, block_id, monkeypatch):
+    monkeypatch.setattr(main, "MAX_ELEMENTS", 5000)
+    monkeypatch.setattr(main, "EXECUTOR", _NoRun())
+    fixed, load = _end_faces(client, block_id)
+    r = client.post("/optimize", json=_job_body(block_id, fixed, load, resolution=40))
+    assert r.status_code == 400 and "27" in r.json()["detail"]
+    assert client.post("/optimize", json=_job_body(block_id, fixed, load, resolution=24)).status_code == 202
+
+
+def test_upload_is_rate_limited_with_retry_after(client, tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "UPLOAD_LIMITER", RateLimiter(2, 3600))
+    p = tmp_path / "b.stl"
+    trimesh.creation.box(extents=(10, 10, 10)).export(p)
+
+    def up():
+        with open(p, "rb") as f:
+            return client.post("/upload", files={"file": ("b.stl", f, "model/stl")})
+
+    assert [up().status_code, up().status_code] == [200, 200]
+    r = up()
+    assert r.status_code == 429 and int(r.headers["retry-after"]) >= 1
+
+
+def test_job_limits_rate_and_queue_cap(client, block_id, monkeypatch):
+    monkeypatch.setattr(main, "EXECUTOR", _NoRun())
+    fixed, load = _end_faces(client, block_id)
+    body = _job_body(block_id, fixed, load, resolution=12)
+
+    monkeypatch.setattr(main, "MAX_PENDING", 2)
+    assert client.post("/optimize", json=body).status_code == 202
+    assert client.post("/optimize", json=body).status_code == 202
+    busy = client.post("/optimize", json=body)
+    assert busy.status_code == 503 and busy.headers["retry-after"]
+
+    monkeypatch.setattr(main, "JOBS", {})
+    monkeypatch.setattr(main, "JOB_LIMITER", RateLimiter(1, 3600))
+    assert client.post("/optimize", json=body).status_code == 202
+    assert client.post("/optimize", json=body).status_code == 429
+
+
+def test_sweep_deletes_old_files_and_forgets_old_jobs(client, tmp_path, monkeypatch):
+    import os
+    import time
+
+    uploads, jobs = tmp_path / "uploads", tmp_path / "jobs"
+    uploads.mkdir(exist_ok=True)
+    jobs.mkdir(exist_ok=True)
+    old_up, new_up, old_out = uploads / "old.stl", uploads / "new.stl", jobs / "old.stl"
+    for f in (old_up, new_up, old_out):
+        f.write_text("x")
+    long_ago = time.time() - 10 * 3600
+    os.utime(old_up, (long_ago, long_ago))
+    os.utime(old_out, (long_ago, long_ago))
+    monkeypatch.setattr(main, "RETENTION_S", 3600.0)
+    main.JOBS["old"] = main.Job(id="old", status="done", created=long_ago)
+    main.JOBS["running"] = main.Job(id="running", status="running", created=long_ago)
+    main.JOBS["fresh"] = main.Job(id="fresh", status="done")
+    main._sweep()
+    assert not old_up.exists() and not old_out.exists() and new_up.exists()
+    assert set(main.JOBS) == {"running", "fresh"}  # a running job is never dropped
+
+
+def test_download_of_a_deleted_result_says_it_expired(client, tmp_path):
+    main.JOBS["gone"] = main.Job(id="gone", status="done", output=tmp_path / "missing.stl")
+    r = client.get("/download/gone")
+    assert r.status_code == 410 and "expired" in r.json()["detail"]
