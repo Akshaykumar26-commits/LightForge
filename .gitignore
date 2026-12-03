@@ -25,3 +25,6 @@ backend/data/
 Thumbs.db
 .vscode/
 .idea/
+
+# vite cache
+.vite/
