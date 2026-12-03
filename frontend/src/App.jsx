@@ -50,6 +50,7 @@ export default function App() {
   const [resolution, setResolution] = useState(24);
   const [reduction, setReduction] = useState(40);
   const [iterations, setIterations] = useState(30);
+  const [filterMm, setFilterMm] = useState(""); // "" = automatic (1.6 voxels)
   const [job, setJob] = useState(null); // {id, status, message, fraction, report, error}
   const [view, setView] = useState("overlay");
   const [error, setError] = useState("");
@@ -157,6 +158,7 @@ export default function App() {
         resolution,
         target_mass_reduction: reduction / 100,
         simp_iterations: iterations,
+        ...(method === "simp" && Number(filterMm) > 0 ? { filter_radius_mm: Number(filterMm) } : {}),
       });
       setJob({ id: job_id, status: "queued", message: "waiting", fraction: 0 });
     } catch (e) {
@@ -310,7 +312,15 @@ export default function App() {
                 </label>
               )}
             </div>
-            <p className="muted">Higher resolution is more accurate but much slower: 24 voxels with topology optimization takes a few minutes.</p>
+            {method === "simp" && (
+              <label>
+                Smallest feature (mm), optional
+                <input type="number" min="0.1" step="0.5" placeholder="auto" value={filterMm} onChange={(e) => setFilterMm(e.target.value)} disabled={running} />
+              </label>
+            )}
+            <p className="muted">
+              Higher resolution is more accurate but slower. {method === "simp" && "Setting the smallest feature in mm keeps the thinnest member the same when you change the resolution; it cannot be finer than one voxel."}
+            </p>
             <button className="primary" onClick={run} disabled={!ready || running}>{running ? "Working…" : "Make it lighter"}</button>
             {running && (
               <div className="progress" role="progressbar" aria-valuenow={Math.round(job.fraction * 100)}>
@@ -344,6 +354,7 @@ export default function App() {
               <dt>Stiffness kept</dt><dd>{fmt(report.stiffness_retained_pct, 0)}%</dd>
               <dt>Strength per gram</dt><dd className={report.specific_strength_gain_pct >= 0 ? "good" : "bad"}>{pct(report.specific_strength_gain_pct)}</dd>
               <dt>Stiffness per gram</dt><dd className={report.specific_stiffness_gain_pct >= -1 ? "good" : "bad"}>{pct(report.specific_stiffness_gain_pct)}</dd>
+              {report.filter_radius_mm != null && <><dt>Filter radius</dt><dd>{fmt(report.filter_radius_mm, 1)} mm</dd></>}
             </dl>
             {report.warnings.map((w) => <div className="banner warn" key={w}>{w}</div>)}
             <a className="button primary" href={downloadUrl(done.id)} download>Download optimized STL</a>

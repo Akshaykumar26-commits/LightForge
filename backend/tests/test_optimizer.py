@@ -3,7 +3,7 @@ import pytest
 import trimesh
 
 from app.materials import get_material
-from app.optimizer import OptimizeParams, gyroid, optimize
+from app.optimizer import OptimizeParams, effective_filter_radius, gyroid, optimize
 
 
 def _facet_with_normal(mesh: trimesh.Trimesh, normal) -> int:
@@ -31,6 +31,32 @@ def _run(block, method, resolution, **kw):
     load = _facet_with_normal(block, [1, 0, 0])
     params = OptimizeParams(method=method, resolution=resolution, target_mass_reduction=0.4, **kw)
     return optimize(block, get_material("al6061"), fixed, load, (0, 0, -500.0), params)
+
+
+def test_effective_filter_radius_converts_mm_to_voxels():
+    assert effective_filter_radius(OptimizeParams(), 1.5) == (1.6, None)  # default: voxels
+    p = OptimizeParams(filter_radius_mm=3.0)
+    assert effective_filter_radius(p, 1.5) == (pytest.approx(2.0), None)
+    assert effective_filter_radius(p, 0.75) == (pytest.approx(4.0), None)  # finer voxel, same size in mm
+    radius, note = effective_filter_radius(p, 5.0)  # under one voxel: clamped, and the user is told
+    assert radius == 1.0 and "smaller than one voxel" in note
+
+
+def test_filter_radius_mm_is_independent_of_resolution(block):
+    for resolution in (12, 16):
+        rep = _run(block, "simp", resolution, simp_iterations=6, bc_keep_voxels=1.0, filter_radius_mm=6.0).report()
+        assert rep["filter_radius_mm"] == pytest.approx(6.0)
+        assert not any("filter radius" in w for w in rep["warnings"])
+
+
+def test_filter_radius_below_one_voxel_warns_and_reports_clamped_size(block):
+    rep = _run(block, "simp", 12, simp_iterations=6, bc_keep_voxels=1.0, filter_radius_mm=1.0).report()
+    assert rep["filter_radius_mm"] == pytest.approx(rep["voxel_size_mm"])  # 60 mm / 12 = 5 mm
+    assert any("filter radius" in w for w in rep["warnings"])
+
+
+def test_gyroid_has_no_filter_radius(block):
+    assert _run(block, "gyroid", 24).report()["filter_radius_mm"] is None
 
 
 def test_simp_beats_gyroid_on_stiffness_per_mass(block):

@@ -13,6 +13,7 @@ from .geometry import face_region_mask
 from .materials import Material
 from .voxel_fea import (
     FEAResult,
+    SolveCache,
     VoxelModel,
     boundary_nodes,
     node_coordinates,
@@ -27,7 +28,8 @@ class OptimizeParams:
     method: str = "simp"  # "simp" (topology optimization) or "gyroid" (stress-graded lattice)
     resolution: int = 40  # voxels along the longest axis (larger is slower)
     simp_iterations: int = 60
-    filter_radius_voxels: float = 1.6  # minimum feature size control
+    filter_radius_voxels: float = 1.6  # filter radius in voxels, used when filter_radius_mm is not set
+    filter_radius_mm: float | None = None  # filter radius in mm: keeps the thinnest member the same at any resolution
     penal: float = 3.0  # SIMP penalization
     target_mass_reduction: float = 0.4  # fraction of baseline mass to remove
     shell_voxels: float = 2.0  # solid skin thickness
@@ -35,6 +37,27 @@ class OptimizeParams:
     cell_fraction: float = 0.25  # gyroid cell size as a fraction of the longest side
     min_safety_factor: float = 1.5  # yield / p99 von Mises
     min_stiffness_ratio: float = 0.25  # reject designs that keep less than this share of the original stiffness
+
+
+MIN_FILTER_VOXELS = 1.0  # a smaller filter does nothing on this grid and lets checkerboards through
+SIMP_SOLVE_TOL = 1e-4  # CG tolerance inside the optimization loop (sensitivities need few digits); verification solves use 1e-8
+
+
+def effective_filter_radius(params: OptimizeParams, h: float) -> tuple[float, str | None]:
+    """Filter radius in voxels, and a warning when the requested radius had to be changed.
+
+    With `filter_radius_mm` set, the radius is `mm / h`, so changing the resolution changes how
+    well the design is resolved but not how thick its thinnest member is.
+    """
+    if params.filter_radius_mm is None:
+        return params.filter_radius_voxels, None
+    radius = params.filter_radius_mm / h
+    if radius < MIN_FILTER_VOXELS:
+        return MIN_FILTER_VOXELS, (
+            f"A filter radius of {params.filter_radius_mm:g} mm is smaller than one voxel ({h:.2f} mm); "
+            f"using {h:.2f} mm. Increase the resolution to resolve finer members."
+        )
+    return radius, None
 
 
 @dataclass
@@ -58,6 +81,7 @@ class OptimizeResult:
     h: float = 0.0
     warnings: list[str] = field(default_factory=list)
     method: str = "simp"
+    filter_radius_mm: float | None = None  # SIMP only: the radius actually used
 
     def report(self) -> dict:
         b, o = self.baseline, self.best.fea
@@ -65,6 +89,7 @@ class OptimizeResult:
         spec_opt = o.stiffness / self.best.mass_g
         return {
             "voxel_size_mm": self.h,
+            "filter_radius_mm": self.filter_radius_mm,
             "baseline": {
                 "mass_g": self.baseline_mass_g,
                 "max_von_mises_mpa": b.max_von_mises,
@@ -190,7 +215,8 @@ def simp_design(
     vf = 1.0 - target_reduction
     passive = (keep_fixed | keep_load) & domain
     emin, p = 1e-4, params.penal
-    sigma = params.filter_radius_voxels / 2.0
+    sigma = effective_filter_radius(params, model.h)[0] / 2.0
+    cache = SolveCache()  # same mesh every iteration: number dofs and build the matrix pattern once
     dom_f = domain.astype(float)
     norm = ndimage.gaussian_filter(dom_f, sigma, mode="constant")
     norm = np.where(norm > 1e-9, norm, 1.0)
@@ -211,7 +237,7 @@ def simp_design(
         if progress:
             progress(f"topology optimization {it + 1}/{params.simp_iterations}", 0.3 + 0.55 * it / params.simp_iterations)
         scale = np.where(domain, emin + (1 - emin) * xphys**p, 0.0)
-        res = solve(model, material, fixed, load, force, modulus_scale=scale)
+        res = solve(model, material, fixed, load, force, rel_tol=SIMP_SOLVE_TOL, modulus_scale=scale, cache=cache)
         dc = filt_adj(-p * (1 - emin) * xphys ** (p - 1) * res.energy)
         dc[passive] = 0.0
         neg = np.maximum(-dc, 1e-30)
@@ -321,6 +347,9 @@ def optimize(
     keep_fixed = face_region_mask(mesh, fixed_facet, flat, keep_tol).reshape(model.shape)
     keep_load = face_region_mask(mesh, load_facet, flat, keep_tol).reshape(model.shape)
     keep = keep_fixed | keep_load
+    filter_radius_vox, filter_note = effective_filter_radius(params, h)
+    if params.method == "simp" and filter_note:
+        warnings.append(filter_note)
     thinnest = float(min(mesh.extents)) / h
     if thinnest < 6:
         warnings.append(
@@ -396,4 +425,5 @@ def optimize(
 
     say("meshing", 0.9)
     out_mesh = solid_to_mesh(best.solid, h, model.origin)
-    return OptimizeResult(base, base_mass, base_sf, best, attempts, out_mesh, h, warnings, params.method)
+    radius_mm = filter_radius_vox * h if params.method == "simp" else None
+    return OptimizeResult(base, base_mass, base_sf, best, attempts, out_mesh, h, warnings, params.method, radius_mm)
