@@ -1,0 +1,13 @@
+.git
+.github
+.claude
+**/node_modules
+**/.venv
+**/__pycache__
+**/.pytest_cache
+frontend/dist
+backend/data
+backend/tests
+samples
+*.md
+!README.md

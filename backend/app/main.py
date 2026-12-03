@@ -1,6 +1,7 @@
 """LightForge API."""
 from __future__ import annotations
 
+import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -17,15 +18,27 @@ from .materials import MATERIALS, get_material
 from .optimizer import OptimizeParams, optimize
 from .samples import SAMPLES, build_sample
 
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+# Deployment settings come from the environment; the defaults are right for local development.
+#   LIGHTFORGE_DATA_DIR        where uploads and job outputs are stored
+#   LIGHTFORGE_CORS_ORIGINS    comma-separated origins allowed to call the API from a browser
+#   LIGHTFORGE_MAX_UPLOAD_MB   largest accepted upload
+#   LIGHTFORGE_STATIC_DIR      a built frontend (frontend/dist) to serve at "/", for one-container deployments
+DATA_DIR = Path(os.environ.get("LIGHTFORGE_DATA_DIR") or Path(__file__).resolve().parent.parent / "data")
 UPLOAD_DIR = DATA_DIR / "uploads"
 ALLOWED = {".stl", ".obj", ".ply", ".3mf", ".off"}
-MAX_BYTES = 50 * 1024 * 1024
+MAX_MB = float(os.environ.get("LIGHTFORGE_MAX_UPLOAD_MB", "50"))
+MAX_BYTES = int(MAX_MB * 1024 * 1024)
+CORS_ORIGINS = [
+    o.strip()
+    for o in os.environ.get("LIGHTFORGE_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
+    if o.strip()
+]
+STATIC_DIR = Path(os.environ["LIGHTFORGE_STATIC_DIR"]) if os.environ.get("LIGHTFORGE_STATIC_DIR") else None
 
 app = FastAPI(title="LightForge", version="0.1.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=CORS_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -70,7 +83,7 @@ async def upload(file: UploadFile = File(...)) -> dict:
         raise HTTPException(400, f"unsupported file type '{suffix}', use one of {sorted(ALLOWED)}")
     data = await file.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
-        raise HTTPException(413, "file too large (50 MB max)")
+        raise HTTPException(413, f"file too large ({MAX_MB:g} MB max)")
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     file_id = uuid.uuid4().hex
     path = UPLOAD_DIR / f"{file_id}{suffix}"
@@ -204,3 +217,10 @@ def download(job_id: str) -> FileResponse:
     if j.status != "done" or j.output is None:
         raise HTTPException(409, "job is not finished")
     return FileResponse(j.output, media_type="model/stl", filename="lightforge_optimized.stl")
+
+
+# One-container deployments: serve the built frontend last, so it never shadows an API route.
+if STATIC_DIR is not None and STATIC_DIR.is_dir():
+    from fastapi.staticfiles import StaticFiles
+
+    app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="ui")
