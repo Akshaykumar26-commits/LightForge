@@ -1,4 +1,7 @@
-export const API = import.meta.env.VITE_API_URL ?? "http://127.0.0.1:8000";
+// `npm run dev` talks to the backend on port 8000. Any production build calls the server it was loaded from
+// (the desktop app, the Docker image), unless VITE_API_URL names another one. This has to hold even where an
+// empty environment variable cannot be set (PowerShell deletes it), so it is decided here, not in the build script.
+export const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? "http://127.0.0.1:8000" : "");
 
 async function json(res) {
   if (!res.ok) {

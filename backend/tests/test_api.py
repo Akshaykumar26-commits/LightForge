@@ -177,7 +177,8 @@ def test_environment_settings_and_one_container_ui(tmp_path):
         "from fastapi.testclient import TestClient\n"
         "from app import main\n"
         "c = TestClient(main.app)\n"
-        "assert c.get('/health').json() == {'status': 'ok'}\n"  # API routes win over the static mount
+        "h = c.get('/health')\n"  # API routes win over the static mount
+        "assert h.json()['status'] == 'ok' and h.headers['x-service'] == 'lightforge'\n"
         "assert c.get('/samples').json()[0]['id']\n"
         "assert 'id=\"root\"' in c.get('/').text\n"
         "assert c.get('/jobs/nope').status_code == 404\n"

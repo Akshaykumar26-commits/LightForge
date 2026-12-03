@@ -28,3 +28,8 @@ Thumbs.db
 
 # vite cache
 .vite/
+
+# build output (the build script writes outside the repo; this is a safety net)
+/dist/
+/build/
+*.spec.bak
