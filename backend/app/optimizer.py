@@ -24,7 +24,11 @@ from .voxel_fea import (
 
 @dataclass
 class OptimizeParams:
-    resolution: int = 64  # voxels along the longest axis
+    method: str = "simp"  # "simp" (topology optimization) or "gyroid" (stress-graded lattice)
+    resolution: int = 40  # voxels along the longest axis (larger is slower)
+    simp_iterations: int = 60
+    filter_radius_voxels: float = 1.6  # minimum feature size control
+    penal: float = 3.0  # SIMP penalization
     target_mass_reduction: float = 0.4  # fraction of baseline mass to remove
     shell_voxels: float = 2.0  # solid skin thickness
     bc_keep_voxels: float = 3.0  # solid slab kept around fixed / loaded faces
@@ -52,6 +56,7 @@ class OptimizeResult:
     mesh: trimesh.Trimesh | None = None
     h: float = 0.0
     warnings: list[str] = field(default_factory=list)
+    method: str = "simp"
 
     def report(self) -> dict:
         b, o = self.baseline, self.best.fea
@@ -77,6 +82,10 @@ class OptimizeResult:
             },
             "mass_reduction_pct": 100.0 * (1 - self.best.mass_g / self.baseline_mass_g),
             "specific_stiffness_gain_pct": 100.0 * (spec_opt / spec_base - 1),
+            # load capacity before yield scales with the safety factor, so SF per gram is strength-to-weight
+            "specific_strength_gain_pct": 100.0
+            * ((self.best.safety_factor / self.best.mass_g) / (self.baseline_safety_factor / self.baseline_mass_g) - 1),
+            "method": self.method,
             "passed": self.best.passed,
             "attempts": [
                 {
@@ -152,6 +161,77 @@ def build_lightweight(
     return _largest_component(out)
 
 
+def simp_design(
+    model: VoxelModel,
+    material: Material,
+    fixed: np.ndarray,
+    load: np.ndarray,
+    force: tuple[float, float, float],
+    keep: np.ndarray,
+    target_reduction: float,
+    params: OptimizeParams,
+    progress: Callable[[str, float], None] | None = None,
+) -> np.ndarray:
+    """Minimum-compliance topology optimization (SIMP + density filter + OC update).
+
+    Returns a binary occupancy grid with exactly the requested volume (BC slabs stay solid).
+    """
+    domain = model.solid
+    n_domain = int(domain.sum())
+    vf = 1.0 - target_reduction
+    passive = keep & domain
+    emin, p = 1e-4, params.penal
+    sigma = params.filter_radius_voxels / 2.0
+    dom_f = domain.astype(float)
+    norm = ndimage.gaussian_filter(dom_f, sigma, mode="constant")
+    norm = np.where(norm > 1e-9, norm, 1.0)
+
+    def filt(a: np.ndarray) -> np.ndarray:
+        out = ndimage.gaussian_filter(a * dom_f, sigma, mode="constant") / norm
+        return np.where(passive, 1.0, out) * dom_f
+
+    def filt_adj(g: np.ndarray) -> np.ndarray:
+        return dom_f * ndimage.gaussian_filter(g * dom_f / norm, sigma, mode="constant")
+
+    dv = filt_adj(dom_f)
+    x = np.where(domain, vf, 0.0)
+    x[passive] = 1.0
+    xphys = filt(x)
+    move = 0.2
+    for it in range(params.simp_iterations):
+        if progress:
+            progress(f"topology optimization {it + 1}/{params.simp_iterations}", 0.3 + 0.55 * it / params.simp_iterations)
+        scale = np.where(domain, emin + (1 - emin) * xphys**p, 0.0)
+        res = solve(model, material, fixed, load, force, modulus_scale=scale)
+        dc = filt_adj(-p * (1 - emin) * xphys ** (p - 1) * res.energy)
+        dc[passive] = 0.0
+        neg = np.maximum(-dc, 1e-30)
+        l1, l2 = 1e-12, 1e12
+        while (l2 - l1) / (l1 + l2) > 1e-4:
+            lmid = 0.5 * (l1 + l2)
+            xnew = np.clip(x * np.sqrt(neg / (dv * lmid + 1e-30)), np.maximum(x - move, 1e-3), np.minimum(x + move, 1.0))
+            xnew = np.where(domain, xnew, 0.0)
+            xnew[passive] = 1.0
+            if filt(xnew)[domain].sum() > vf * n_domain:
+                l1 = lmid
+            else:
+                l2 = lmid
+        change = float(np.abs(xnew - x).max())
+        x = xnew
+        xphys = filt(x)
+        if change < 0.01 and it > 10:
+            break
+
+    # binarize to exactly the target volume; passive slabs always solid
+    free_idx = np.argwhere(domain & ~passive)
+    k = max(int(round(vf * n_domain)) - int(passive.sum()), 0)
+    values = xphys[free_idx[:, 0], free_idx[:, 1], free_idx[:, 2]]
+    chosen = free_idx[np.argsort(-values)[:k]]
+    out = passive.copy()
+    out[chosen[:, 0], chosen[:, 1], chosen[:, 2]] = True
+    return _largest_component(out)
+
+
 def solid_to_mesh(solid: np.ndarray, h: float, origin: np.ndarray) -> trimesh.Trimesh:
     field_ = np.pad(solid.astype(float), 1)
     field_ = ndimage.gaussian_filter(field_, 0.7)
@@ -224,7 +304,12 @@ def optimize(
     best: Attempt | None = None
     for n_try, target in enumerate(targets):
         say(f"lightweight attempt {n_try + 1}/{len(targets)}", 0.3 + 0.15 * n_try)
-        solid2 = build_lightweight(model, base.von_mises, keep, target, params, cell_mm)
+        if params.method == "gyroid":
+            solid2 = build_lightweight(model, base.von_mises, keep, target, params, cell_mm)
+        elif params.method == "simp":
+            solid2 = simp_design(model, material, fx, ld, force, keep, target, params, progress)
+        else:
+            raise ValueError(f"unknown method '{params.method}', use 'simp' or 'gyroid'")
         m2 = VoxelModel(solid=solid2, origin=model.origin, h=h)
         fx2, ld2 = bcs(solid2)
         try:
@@ -247,4 +332,4 @@ def optimize(
 
     say("meshing", 0.9)
     out_mesh = solid_to_mesh(best.solid, h, model.origin)
-    return OptimizeResult(base, base_mass, base_sf, best, attempts, out_mesh, h, warnings)
+    return OptimizeResult(base, base_mass, base_sf, best, attempts, out_mesh, h, warnings, params.method)

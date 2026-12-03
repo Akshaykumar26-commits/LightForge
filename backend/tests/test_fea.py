@@ -55,21 +55,24 @@ def test_cantilever_tip_deflection_matches_beam_theory():
     assert res.max_von_mises >= 0.8 * sigma
 
 
-def test_matrix_free_cg_agrees_with_direct(monkeypatch):
+@pytest.mark.parametrize("tier", ["amg", "matrix_free"])
+def test_iterative_solvers_agree_with_direct(monkeypatch, tier):
     from app import voxel_fea
 
     mat = get_material("steel")
-    model = _beam_model(L=40, w=8, hgt=8, h=2.0)
+    model = _beam_model(L=40, w=8, hgt=8, h=1.0)
     nodes = (model.shape[0] + 1, model.shape[1] + 1, model.shape[2] + 1)
     fixed = np.zeros(nodes, dtype=bool)
     fixed[0, :, :] = True
     load = np.zeros(nodes, dtype=bool)
     load[-1, :, :] = True
+    monkeypatch.setattr(voxel_fea, "DIRECT_SOLVE_MAX_ELEMENTS", 10**6)
     direct = solve(model, mat, fixed, load, (0.0, 0.0, -50.0))
     monkeypatch.setattr(voxel_fea, "DIRECT_SOLVE_MAX_ELEMENTS", 0)
-    cg = solve(model, mat, fixed, load, (0.0, 0.0, -50.0))
-    assert cg.converged
-    assert cg.max_displacement == pytest.approx(direct.max_displacement, rel=1e-4)
+    monkeypatch.setattr(voxel_fea, "AMG_MAX_ELEMENTS", 10**6 if tier == "amg" else 0)
+    it = solve(model, mat, fixed, load, (0.0, 0.0, -50.0))
+    assert it.converged
+    assert it.max_displacement == pytest.approx(direct.max_displacement, rel=1e-4)
 
 
 def test_missing_boundary_conditions_raise():
