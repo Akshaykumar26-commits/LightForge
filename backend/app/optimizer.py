@@ -128,6 +128,10 @@ class OptimizeResult:
     warnings: list[str] = field(default_factory=list)
     method: str = "simp"
     filter_radius_mm: float | None = None  # SIMP only: the radius actually used
+    # what is needed to map the voxel results back onto the meshes (stress and displacement views)
+    origin: np.ndarray | None = None
+    base_solid: np.ndarray | None = None
+    source_mesh: trimesh.Trimesh | None = None
 
     def report(self) -> dict:
         b, o = self.baseline, self.best.fea
@@ -518,4 +522,7 @@ def optimize_setup(
     say("meshing", 0.9)
     out_mesh = solid_to_mesh(best.solid, h, model.origin)
     radius_mm = filter_radius_vox * h if params.method == "simp" else None
-    return OptimizeResult(base, base_mass, base_sf, best, attempts, out_mesh, h, warnings, params.method, radius_mm)
+    return OptimizeResult(
+        base, base_mass, base_sf, best, attempts, out_mesh, h, warnings, params.method, radius_mm,
+        origin=model.origin, base_solid=model.solid, source_mesh=mesh,
+    )

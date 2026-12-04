@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Viewer from "./Viewer.jsx";
+import { GRADIENT_CSS } from "./colormap.js";
 import {
   analyze,
   cancelJob,
   downloadUrl,
+  fetchField,
   getEstimate,
   getFaces,
   getJob,
@@ -161,6 +163,9 @@ export default function App() {
   const [loads, setLoads] = useState([]);
   const [active, setActive] = useState(null); // {kind: "support" | "load", key}: clicking a face adds it here
   const [hover, setHover] = useState(null);
+  const [fieldTarget, setFieldTarget] = useState("optimized"); // which part the stress / displacement view shows
+  const [field, setField] = useState(null); // {key, values, deform, stats}
+  const [exaggeration, setExaggeration] = useState(1); // times the automatic deformation scale
   const [method, setMethod] = useState("simp");
   const [resolution, setResolution] = useState(24);
   const [reduction, setReduction] = useState(40);
@@ -330,6 +335,35 @@ export default function App() {
   useEffect(() => {
     if (done) setView("overlay");
   }, [done?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  // stress and displacement of a finished job, fetched when one of those views is opened
+  const fieldName = view === "stress" ? "von_mises" : view === "displacement" ? "displacement" : null;
+  const fieldKey = done && fieldName ? `${done.id}|${fieldTarget}|${fieldName}` : null;
+  useEffect(() => {
+    if (!fieldKey || field?.key === fieldKey) return;
+    let stale = false;
+    Promise.all([
+      fetchField(done.id, fieldTarget, fieldName),
+      fieldName === "displacement" ? fetchField(done.id, fieldTarget, "deform") : Promise.resolve(null),
+    ])
+      .then(([a, b]) => !stale && setField({ key: fieldKey, values: a.values, stats: a.stats, deform: b ? b.values : null }))
+      .catch((e) => setError(e.message));
+    return () => {
+      stale = true;
+    };
+  }, [fieldKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const fieldReady = field && field.key === fieldKey ? field : null;
+  const partSize = analysis ? Math.max(...analysis.size) : 1;
+  // the deformation is tiny in real units: scale it so the largest movement is a few percent of the part, times the slider
+  const autoScale = fieldReady?.deform && fieldReady.stats.max > 0 ? (0.06 * partSize) / fieldReady.stats.max : 0;
+  const fieldProp = fieldReady
+    ? {
+        stlUrl: fieldTarget === "original" ? meshUrl(file.id) : downloadUrl(done.id),
+        values: fieldReady.values,
+        deform: fieldReady.deform,
+        range: fieldReady.stats.p99,
+        scale: view === "displacement" ? exaggeration * autoScale : 0,
+      }
+    : null;
   const stop = async () => {
     try {
       await cancelJob(job.id);
@@ -591,7 +625,7 @@ export default function App() {
         {analysis && faceData ? (
           <>
             <div className="toolbar" role="radiogroup" aria-label="View">
-              {[["original", "Original"], ["live", "Live"], ["overlay", "Overlay"], ["optimized", "Optimized"]].map(([k, label]) => (
+              {[["original", "Original"], ["live", "Live"], ["overlay", "Overlay"], ["optimized", "Optimized"], ["stress", "Stress"], ["displacement", "Displacement"]].map(([k, label]) => (
                 <button
                   key={k}
                   className={view === k ? "on" : ""}
@@ -604,6 +638,31 @@ export default function App() {
                 </button>
               ))}
             </div>
+            {(view === "stress" || view === "displacement") && done && (
+              <div className="field-panel">
+                <div className="segmented" role="radiogroup" aria-label="Part shown">
+                  {[["optimized", "Optimized"], ["original", "Original"]].map(([k, label]) => (
+                    <button key={k} className={fieldTarget === k ? "on fixed" : ""} onClick={() => setFieldTarget(k)} role="radio" aria-checked={fieldTarget === k}>{label}</button>
+                  ))}
+                </div>
+                <div className="legend" style={{ background: GRADIENT_CSS }} aria-hidden="true" />
+                <div className="legend-labels">
+                  <span>0</span>
+                  <span>{fieldReady ? `${fmt(fieldReady.stats.p99, view === "stress" ? 0 : 4)} ${view === "stress" ? "MPa" : "mm"} or more` : "…"}</span>
+                </div>
+                <p className="muted">
+                  {view === "stress"
+                    ? `Von Mises stress, coloured up to its 99th percentile${fieldReady ? ` (peak ${fmt(fieldReady.stats.max, 0)} MPa, yield ${fmt(mat?.yield_strength / 1e6, 0)} MPa)` : ""}. Voxel-level, so peaks next to supports and loads are rough.`
+                    : `Displacement, drawn exaggerated ×${fmt(exaggeration * (autoScale || 0), 0)} so it can be seen.`}
+                </p>
+                {view === "displacement" && (
+                  <label>
+                    Exaggeration
+                    <input type="range" min="0" max="3" step="0.1" value={exaggeration} onChange={(e) => setExaggeration(Number(e.target.value))} />
+                  </label>
+                )}
+              </div>
+            )}
             {hovered && <div className="hover-info">{faceName(hovered)}{active ? " · click to add or remove" : ""}</div>}
             <Viewer
               key={file.id}
@@ -617,6 +676,7 @@ export default function App() {
               originalUrl={meshUrl(file.id)}
               optimizedUrl={done ? downloadUrl(done.id) : null}
               liveUrl={liveUrl}
+              field={fieldProp}
               view={view}
             />
           </>

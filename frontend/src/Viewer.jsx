@@ -3,6 +3,7 @@ import { Canvas, useLoader, useThree } from "@react-three/fiber";
 import { OrbitControls } from "@react-three/drei";
 import { BufferAttribute, Vector3 } from "three";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
+import { colormap } from "./colormap.js";
 
 // per-triangle colours (0..1 RGB) for faces by what they are used for
 const FACE_COLORS = {
@@ -31,6 +32,45 @@ function Part({ url, color, opacity = 1 }) {
         metalness={0.1}
         depthWrite={opacity >= 1}
       />
+    </mesh>
+  );
+}
+
+/**
+ * A part coloured by a result field (one value per STL corner), optionally pushed out of shape by the
+ * displacement (`deform`: xyz per corner, mm) times `scale`.
+ */
+function FieldPart({ url, values, deform, range, scale }) {
+  const geometry = useLoader(STLLoader, url);
+  const geo = useMemo(() => {
+    const g = geometry.clone();
+    g.computeVertexNormals();
+    g.setAttribute("color", new BufferAttribute(new Float32Array(g.attributes.position.count * 3).fill(0.8), 3));
+    g.userData.base = g.attributes.position.array.slice();
+    return g;
+  }, [geometry]);
+
+  useEffect(() => {
+    const attr = geo.attributes.color;
+    if (values.length !== attr.count) return; // a field of another mesh, still on its way out
+    for (let i = 0; i < attr.count; i++) {
+      const [r, g, b] = colormap(range > 0 ? values[i] / range : 0);
+      attr.setXYZ(i, r, g, b);
+    }
+    attr.needsUpdate = true;
+  }, [geo, values, range]);
+
+  useEffect(() => {
+    const pos = geo.attributes.position;
+    const base = geo.userData.base;
+    for (let i = 0; i < base.length; i++) pos.array[i] = base[i] + (deform && scale ? deform[i] * scale : 0);
+    pos.needsUpdate = true;
+    geo.computeBoundingSphere();
+  }, [geo, deform, scale]);
+
+  return (
+    <mesh geometry={geo}>
+      <meshStandardMaterial color="#ffffff" vertexColors roughness={0.6} metalness={0.05} />
     </mesh>
   );
 }
@@ -162,6 +202,7 @@ export default function Viewer({
   originalUrl,
   optimizedUrl,
   liveUrl,
+  field,
   view,
 }) {
   const { center, size, radius } = useMemo(() => {
@@ -176,9 +217,10 @@ export default function Viewer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [analysis.bbox_min.join(), analysis.bbox_max.join()]);
 
-  const live = view === "live" && !!liveUrl;
-  const showOriginal = live || view !== "optimized" || !optimizedUrl;
-  const showOptimized = !live && optimizedUrl && view !== "original";
+  const showField = (view === "stress" || view === "displacement") && !!field;
+  const live = !showField && view === "live" && !!liveUrl;
+  const showOriginal = !showField && (live || view !== "optimized" || !optimizedUrl);
+  const showOptimized = !showField && !live && optimizedUrl && view !== "original";
   const ghost = live || (showOptimized && view === "overlay");
 
   return (
@@ -202,6 +244,7 @@ export default function Viewer({
         )}
         {showOptimized && <Part url={optimizedUrl} color="#22c55e" />}
         {live && <LivePart url={liveUrl} />}
+        {showField && <FieldPart url={field.stlUrl} values={field.values} deform={field.deform} range={field.range} scale={field.scale} />}
       </Suspense>
       <gridHelper args={[size * 3, 12, "#64748b", "#334155"]} position={[center[0], center[1], analysis.bbox_min[2] - size * 0.01]} rotation={[Math.PI / 2, 0, 0]} />
       <OrbitControls makeDefault target={center} enableDamping />

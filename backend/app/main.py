@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
 
+import numpy as np
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
@@ -16,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, model_validator
 
 from . import __version__
+from .fields import per_corner, vertex_values
 from .geometry import analyse, load_mesh, repair_mesh, segment_faces
 from .materials import MATERIALS, get_material
 from .limits import RateLimiter, client_ip, remove_older_than
@@ -58,6 +60,7 @@ app.add_middleware(
     allow_origins=CORS_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Min", "X-P99", "X-Max"],  # the colour range of /jobs/{id}/field
 )
 
 
@@ -244,6 +247,7 @@ class Job:
     preview: bytes | None = None  # the design so far, as binary STL
     preview_version: int = 0
     cancel_requested: bool = False
+    result: object | None = None  # the OptimizeResult, kept for the stress and displacement views
 
 
 JOBS: dict[str, Job] = {}
@@ -304,7 +308,7 @@ def _run_job(job: Job, req: OptimizeRequest) -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
         out = out_dir / f"{job.id}.stl"
         result.mesh.export(out)
-        job.output, job.report = out, result.report()
+        job.output, job.report, job.result = out, result.report(), result
         job.status, job.message, job.fraction = "done", "finished", 1.0
     except Cancelled:
         job.status, job.message = "cancelled", "stopped"
@@ -395,6 +399,38 @@ def cancel_job(job_id: str) -> dict:
         if j.status == "queued":
             j.status, j.message = "cancelled", "stopped"
     return {"status": j.status}
+
+
+@app.get("/jobs/{job_id}/field")
+def job_field(
+    job_id: str,
+    target: Literal["original", "optimized"] = "optimized",
+    name: Literal["von_mises", "displacement", "deform"] = "von_mises",
+) -> Response:
+    """Stress (MPa), displacement magnitude (mm) or displacement vectors (mm) on the surface of a finished job.
+
+    Little-endian float32, one value (or three for `deform`) per triangle corner in the order of the STL of
+    `/mesh/{file_id}` (target=original) or `/download/{job_id}` (target=optimized). The colour range comes in
+    the headers X-Min, X-P99 and X-Max: stress next to a support or load spikes, so colour to the 99th
+    percentile.
+    """
+    j = _job(job_id)
+    if j.status != "done" or j.result is None:
+        raise HTTPException(409, "job is not finished")
+    r = j.result
+    if target == "original":
+        mesh, fea, solid = r.source_mesh, r.baseline, r.base_solid
+    else:
+        mesh, fea, solid = r.mesh, r.best.fea, r.best.solid
+    values = vertex_values(mesh, fea, solid, r.origin, r.h, name)
+    scalar = np.linalg.norm(values, axis=1) if values.ndim == 2 else values
+    headers = {
+        "X-Min": f"{float(scalar.min()):.6g}",
+        "X-P99": f"{float(np.percentile(scalar, 99)):.6g}",
+        "X-Max": f"{float(scalar.max()):.6g}",
+        "Cache-Control": "no-store",
+    }
+    return Response(per_corner(mesh, values).astype("<f4").tobytes(), media_type="application/octet-stream", headers=headers)
 
 
 @app.get("/download/{job_id}")
