@@ -2,11 +2,19 @@
 
 Upload a 3D part (STL/OBJ), let the app analyse it, and get back a lighter version that is checked for strength. Free and open source (MIT).
 
-> Status: early development. This is a design aid, not engineering certification. Linear-elastic, single static load case, voxel-resolution accuracy.
+> Status: first release candidate (v0.1.0). This is a design aid, not engineering certification. Linear-elastic, single static load case, voxel-resolution accuracy. Presenting it? See [docs/DEMO.md](docs/DEMO.md).
 
 ## Install on Windows (no setup needed)
 
 Download **LightForge-Setup.exe** (or the portable zip) from [Releases](https://github.com/Akshaykumar26-commits/LightForge/releases), run it, and start LightForge: it opens in your browser and works without an internet connection. Details, the SmartScreen warning and uninstall steps are in [docs/INSTALL.md](docs/INSTALL.md). Developers can run it from source (below) or rebuild the installer with `packaging/build.ps1`.
+
+## What you can do in the app
+
+- Load a part (STL, OBJ, PLY, 3MF, OFF) or one of six samples, and pick the material.
+- Mark **supports** (fixed, or a roller blocking one direction) and **loads** (force, pressure or torque; several at once) by clicking faces on the part, including curved faces and holes.
+- Choose a **speed preset** (Fast, Normal, Precise) and see the expected run time before pressing the button.
+- Watch the design form **live** with a convergence plot, and stop it at any time.
+- Inspect the result as **stress** and **displacement** (exaggerated) for the optimized part or the original, and download the optimized STL.
 
 ## How it works
 
@@ -17,7 +25,7 @@ Download **LightForge-Setup.exe** (or the portable zip) from [Releases](https://
 5. **Verify**: re-run FEA and report mass reduction, stiffness-to-weight, peak von Mises stress and safety factor.
 6. **Export** the optimized STL and a JSON report.
 
-The LLM is optional. It only turns text into a validated JSON setup, describes a rendered view of the part, and explains the results. It never produces geometry numbers. Any OpenAI-compatible provider works (OpenRouter, NVIDIA NIM, Google AI Studio); see `.env.example`.
+Planned, not built yet: an optional LLM helper that would turn a sentence such as "fixed at the bottom, 500 N down on the top" into the setup form for you to confirm, and explain results in plain language. It would never produce geometry or physics numbers. Today everything is set up by hand in the UI.
 
 ## Results so far
 
@@ -76,7 +84,7 @@ Backend (port 8000) and frontend (port 5173) in two terminals, see below. Open h
 ## Layout
 
 ```
-backend/    FastAPI app (geometry, voxel FEA, lattice, LLM client) and tests
+backend/    FastAPI app (geometry, faces, voxel FEA, optimizer, lattice), desktop launcher, tests
 frontend/   Vite + React + three.js viewer
 samples/    small test STLs
 ```
