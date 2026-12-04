@@ -445,3 +445,18 @@ def test_result_fields_need_a_finished_job_and_a_known_name(client):
     assert client.get("/jobs/nope/field").status_code == 404
     assert client.get("/jobs/busy/field", params={"name": "heat"}).status_code == 422
     assert client.get("/jobs/busy/field", params={"target": "both"}).status_code == 422
+
+
+def test_estimate_forecasts_the_run_time(client, block_id, monkeypatch):
+    from app import calibrate as cal
+
+    monkeypatch.setattr(cal, "_factor", 1.5)
+    e = client.get(f"/estimate/{block_id}", params={"resolution": 24, "iterations": 30}).json()
+    assert e["seconds"] == pytest.approx(cal.forecast_seconds(e["elements"], 30)) and e["calibrated"] is True
+    assert e["seconds_if_retried"] == pytest.approx(2 * e["seconds"])
+    more = client.get(f"/estimate/{block_id}", params={"resolution": 24, "iterations": 60}).json()
+    assert 1.4 * e["seconds"] < more["seconds"] < 2.0 * e["seconds"]
+    gyroid = client.get(f"/estimate/{block_id}", params={"resolution": 24, "method": "gyroid"}).json()
+    assert 0 < gyroid["seconds"] < e["seconds"] / 2 and gyroid["seconds_if_retried"] == gyroid["seconds"]
+    assert client.get(f"/estimate/{block_id}", params={"iterations": 5}).status_code == 422
+    assert client.get(f"/estimate/{block_id}", params={"method": "magic"}).status_code == 422

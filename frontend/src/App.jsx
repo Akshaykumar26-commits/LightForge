@@ -38,6 +38,15 @@ const SUPPORT_TYPES = {
 };
 const LOAD_KINDS = { force: "Force", pressure: "Pressure", moment: "Torque" };
 
+// speed presets: resolution (voxels along the longest side) and iterations
+const PRESETS = [
+  ["Fast", 20, 20],
+  ["Normal", 28, 30],
+  ["Precise", 36, 40],
+];
+
+const fmtTime = (s) => (s < 90 ? `${Math.max(1, Math.round(s))} s` : `${(s / 60).toFixed(1)} min`);
+
 const fmt = (v, digits = 1) =>
   v == null || Number.isNaN(v) ? "n/a" : Math.abs(v) >= 1000 ? Math.round(v).toLocaleString() : Number(v).toFixed(digits);
 const pct = (v) => (v == null ? "n/a" : `${v > 0 ? "+" : ""}${v.toFixed(1)}%`);
@@ -275,16 +284,19 @@ export default function App() {
   const [estimate, setEstimate] = useState(null);
   useEffect(() => {
     setEstimate(null);
-    if (!file || !analysis?.watertight || resolution < 12 || resolution > 48) return;
+    if (!file || !analysis?.watertight || resolution < 12 || resolution > 48 || iterations < 10 || iterations > 80) return;
     let stale = false;
     const t = setTimeout(() => {
-      getEstimate(file.id, resolution).then((e) => !stale && setEstimate(e)).catch(() => {});
+      getEstimate(file.id, resolution, iterations, method).then((e) => !stale && setEstimate(e)).catch(() => {});
     }, 300);
     return () => {
       stale = true;
       clearTimeout(t);
     };
-  }, [file, analysis, resolution]);
+  }, [file, analysis, resolution, iterations, method]);
+
+  // a preset, but never finer than this server will solve for this part
+  const presetResolution = (res) => Math.min(res, estimate?.max_resolution ?? res);
 
   const usedSupports = supports.filter((s) => s.faces.length);
   const usedLoads = loads.filter((l) => l.faces.length && loadAmount(l) !== 0 && !Number.isNaN(loadAmount(l)));
@@ -544,6 +556,24 @@ export default function App() {
               Mass to remove: <b>{reduction}%</b>
               <input type="range" min="10" max="70" step="5" value={reduction} onChange={(e) => setReduction(Number(e.target.value))} disabled={running} />
             </label>
+            {method === "simp" && (
+              <div className="segmented" role="group" aria-label="Speed preset">
+                {PRESETS.map(([name, res, its]) => (
+                  <button
+                    key={name}
+                    className={resolution === presetResolution(res) && iterations === its ? "on fixed" : ""}
+                    onClick={() => {
+                      setResolution(presetResolution(res));
+                      setIterations(its);
+                    }}
+                    disabled={running}
+                    title={`${res} voxels, ${its} iterations`}
+                  >
+                    {name}
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="row">
               <label>
                 Resolution (voxels)
@@ -568,6 +598,7 @@ export default function App() {
             {estimate && (
               <p className={tooBig ? "banner warn" : "muted"}>
                 About {estimate.elements.toLocaleString()} voxel elements ({estimate.voxel_size_mm.toFixed(2)} mm voxels).
+                {!tooBig && estimate.seconds != null && ` Expected time: about ${fmtTime(estimate.seconds)}${method === "simp" ? ` (up to ${fmtTime(estimate.seconds_if_retried)} if the first design is rejected and a gentler one is tried)` : ""}.`}
                 {tooBig && ` Too many for this server (limit ${estimate.max_elements.toLocaleString()}): use a resolution of ${estimate.max_resolution} or lower.`}
               </p>
             )}

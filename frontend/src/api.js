@@ -68,8 +68,8 @@ export const getSamples = () => fetch(`${API}/samples`).then(json);
 
 export const getFaces = (fileId, angle) => fetch(`${API}/faces/${fileId}?angle=${angle}`).then(json);
 
-export const getEstimate = (fileId, resolution) =>
-  fetch(`${API}/estimate/${fileId}?resolution=${resolution}`).then(json);
+export const getEstimate = (fileId, resolution, iterations, method) =>
+  fetch(`${API}/estimate/${fileId}?resolution=${resolution}&iterations=${iterations}&method=${method}`).then(json);
 
 /** Download a sample as a File so it goes through the same upload path as a user's own part. */
 export async function fetchSample(id) {

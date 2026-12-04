@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 import uuid
+from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -17,6 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, model_validator
 
 from . import __version__
+from .calibrate import calibrate, forecast_seconds, is_calibrated
 from .fields import per_corner, vertex_values
 from .geometry import analyse, load_mesh, repair_mesh, segment_faces
 from .materials import MATERIALS, get_material
@@ -53,7 +56,14 @@ RETENTION_S = float(os.environ.get("LIGHTFORGE_RETENTION_HOURS", "6")) * 3600
 UPLOAD_LIMITER = RateLimiter(int(os.environ.get("LIGHTFORGE_UPLOADS_PER_HOUR", "60")), 3600)
 JOB_LIMITER = RateLimiter(int(os.environ.get("LIGHTFORGE_JOBS_PER_HOUR", "20")), 3600)
 
-app = FastAPI(title="LightForge", version=__version__)
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # time a few solves in the background (about a second) so run-time forecasts fit this computer
+    threading.Thread(target=calibrate, daemon=True, name="calibrate").start()
+    yield
+
+
+app = FastAPI(title="LightForge", version=__version__, lifespan=lifespan)
 app.add_middleware(GZipMiddleware, minimum_size=1000)  # face tables of big meshes are large
 app.add_middleware(
     CORSMiddleware,
@@ -163,12 +173,25 @@ def mesh_file(file_id: str) -> Response:
 
 
 @app.get("/estimate/{file_id}")
-def estimate(file_id: str, resolution: int = 24) -> dict:
-    """How many voxel elements a job at this resolution needs, and whether the server will accept it."""
+def estimate(
+    file_id: str,
+    resolution: int = 24,
+    iterations: int = 30,
+    method: Literal["simp", "gyroid"] = "simp",
+) -> dict:
+    """How many voxel elements a job at this resolution needs, whether the server will accept it, and how
+    long it should take on this computer (`seconds`; `seconds_if_retried` when the first design is rejected
+    and a gentler one is tried)."""
     if not 12 <= resolution <= 48:
         raise HTTPException(422, "resolution must be between 12 and 48")
+    if not 10 <= iterations <= 80:
+        raise HTTPException(422, "iterations must be between 10 and 80")
     mesh, _ = repair_mesh(load_mesh(_upload_path(file_id)))
-    return estimate_size(mesh, resolution, MAX_ELEMENTS)
+    out = estimate_size(mesh, resolution, MAX_ELEMENTS)
+    out["seconds"] = forecast_seconds(out["elements"], iterations, method)
+    out["seconds_if_retried"] = out["seconds"] * 2 if method == "simp" else out["seconds"]
+    out["calibrated"] = is_calibrated()
+    return out
 
 
 @app.get("/faces/{file_id}")
